@@ -1121,6 +1121,103 @@ async fn test_validate_tablespace_missing_errors() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Bloat ratio must come from the named index (K1): two schemas may hold indexes
+// with the same name, and the schemas are not on search_path.
+// ---------------------------------------------------------------------------
+
+/// The bloat figure the query should produce for `schema.index`, computed from that index's own OIDs.
+async fn expected_bloat_ratio(client: &Client, schema: &str, index: &str) -> Result<f64> {
+    let row = client
+        .query_one(
+            "SELECT round(
+                 ((i.relpages::numeric / NULLIF(t.relpages, 0)) * 100)
+                 - ((pg_relation_size(i.oid)::numeric / NULLIF(pg_relation_size(t.oid), 0)) * 100)
+             , 2)::float8
+             FROM pg_index x
+             JOIN pg_class i ON i.oid = x.indexrelid
+             JOIN pg_class t ON t.oid = x.indrelid
+             JOIN pg_namespace n ON n.oid = i.relnamespace
+             WHERE n.nspname = $1 AND i.relname = $2",
+            &[&schema, &index],
+        )
+        .await?;
+    Ok(row.get::<_, Option<f64>>(0).unwrap_or(0.0))
+}
+
+/// Creates `schema.table` with an index named `index` holding `rows` rows, then deletes half of them
+/// so the index has something to measure.
+async fn create_bloated_index(client: &Client, schema: &str, index: &str, rows: i32) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\";
+             CREATE TABLE \"{schema}\".t (id int, v text);
+             CREATE INDEX \"{index}\" ON \"{schema}\".t (id);
+             INSERT INTO \"{schema}\".t SELECT g, md5(g::text) FROM generate_series(1, {rows}) g;
+             DELETE FROM \"{schema}\".t WHERE id % 2 = 0;
+             ANALYZE \"{schema}\".t;"
+        ))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_ratio_reads_the_named_schemas_index() -> Result<()> {
+    let client = create_test_connection().await?;
+    let (a, b, idx) = ("bloat_k1_a", "bloat_k1_b", "idx_bloat_same_name");
+    for s in [a, b] {
+        drop_test_schema(&client, s).await?;
+    }
+    create_bloated_index(&client, a, idx, 200_000).await?;
+    create_bloated_index(&client, b, idx, 1_000).await?;
+
+    let ratio_a = pg_reindexer::index_operations::get_index_bloat_ratio(&client, a, idx).await?;
+    let ratio_b = pg_reindexer::index_operations::get_index_bloat_ratio(&client, b, idx).await?;
+    let expected_a = expected_bloat_ratio(&client, a, idx).await?;
+    let expected_b = expected_bloat_ratio(&client, b, idx).await?;
+
+    for s in [a, b] {
+        drop_test_schema(&client, s).await?;
+    }
+
+    assert!((ratio_a - expected_a).abs() < 0.005, "schema {a}: got {ratio_a}, expected {expected_a}");
+    assert!((ratio_b - expected_b).abs() < 0.005, "schema {b}: got {ratio_b}, expected {expected_b}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_ratio_quoted_and_dotted_names() -> Result<()> {
+    let client = create_test_connection().await?;
+    let (schema, idx) = ("Bloat.Mixed Case", "Idx.Mixed Case");
+    drop_test_schema(&client, schema).await?;
+    create_bloated_index(&client, schema, idx, 50_000).await?;
+
+    let got = pg_reindexer::index_operations::get_index_bloat_ratio(&client, schema, idx).await;
+    let expected = expected_bloat_ratio(&client, schema, idx).await;
+
+    drop_test_schema(&client, schema).await?;
+
+    let (got, expected) = (got?, expected?);
+    assert!((got - expected).abs() < 0.005, "got {got}, expected {expected}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_ratio_missing_index_is_zero() -> Result<()> {
+    let client = create_test_connection().await?;
+    let ratio = pg_reindexer::index_operations::get_index_bloat_ratio(
+        &client,
+        "public",
+        "no_such_index_for_bloat_test",
+    )
+    .await?;
+    assert_eq!(ratio, 0.0);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Active-vacuum check (K2): only a manual VACUUM in the database being reindexed
 // counts. A vacuum in another database does not block REINDEX here.
 // ---------------------------------------------------------------------------

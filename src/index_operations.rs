@@ -503,20 +503,23 @@ pub async fn validate_index_integrity(
     }
 }
 
+/// Bloat percentage of the index `schema_name.index_name`. Returns 0.0 when the index has no
+/// measurable size (no pages) or does not exist.
 pub async fn get_index_bloat_ratio(
     client: &tokio_postgres::Client,
+    schema_name: &str,
     index_name: &str,
 ) -> Result<f64> {
     let rows = client
-        .query(crate::queries::GET_INDEX_BLOAT_RATIO, &[&index_name])
+        .query(crate::queries::GET_INDEX_BLOAT_RATIO, &[&schema_name, &index_name])
         .await
         .context("Failed to query index bloat ratio")?;
 
+    // The query matches at most one index, so the first row is the one we asked for
     if let Some(row) = rows.first() {
-        // Handle numeric type conversion by getting as string and parsing
-        let bloat_percentage_str: String = row.get(0);
-        let bloat_percentage_f64 = bloat_percentage_str.parse::<f64>().unwrap_or(0.0);
-        Ok(bloat_percentage_f64)
+        // NULL when the table has no size to divide by; treat as no measurable bloat
+        let bloat_percentage: Option<String> = row.get(0);
+        Ok(bloat_percentage.and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0))
     } else {
         // If no rows returned, assume no bloat
         Ok(0.0)
@@ -979,7 +982,8 @@ pub async fn reindex_index_with_memory_table(
 
     // Check bloat ratio if threshold is specified
     if let Some(threshold) = bloat_threshold {
-        let bloat_ratio = get_index_bloat_ratio(&client, &index_info.index_name).await?;
+        let bloat_ratio =
+            get_index_bloat_ratio(&client, &index_info.schema_name, &index_info.index_name).await?;
         if bloat_ratio < threshold as f64 {
             logger.log(
                 logging::LogLevel::Info,
