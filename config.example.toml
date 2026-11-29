@@ -1,5 +1,10 @@
 # PostgreSQL Reindexer Configuration File (TOML example)
-# CLI arguments take precedence over values in this file
+#
+# CLI arguments take precedence over values in this file.
+#
+# The active values below are an example setup, NOT the built-in defaults.
+# Each commented-out key shows its built-in default in a trailing comment.
+# Unknown keys are reported as warnings (for example a misspelt key).
 
 # Connection settings
 host = "localhost"
@@ -11,51 +16,65 @@ password = "${PG_PASSWORD}"  # Recommended: reference an environment variable in
 
 # Schema settings
 # schema = "public"  # Can be a single schema or comma-separated list
-discover-all-schemas = true  # Alternative to schema
+discover-all-schemas = true  # Built-in default: false
 # table = "users"  # Optional: reindex indexes for a specific table only
 
 # Operation settings
-dry-run = false
-threads = 1
+dry-run = false  # Built-in default: false
+threads = 1  # Built-in default: 2
 
 # Skip checks
-skip-inactive-replication-slots = false
-skip-sync-replication-connection = false
-skip-active-vacuums = false
+skip-inactive-replication-slots = false  # Built-in default: false
+skip-sync-replication-connection = false  # Built-in default: false
+skip-active-vacuums = false  # Built-in default: false
 
 # Size filtering
-max-size-gb = 1024
-min-size-gb = 0
+max-size-gb = 1024  # Built-in default: 1024
+min-size-gb = 0  # Built-in default: 0
 
 # Index type: "btree", "constraint", or "all"
-index-type = "btree"
+#   btree      - regular b-tree indexes (default)
+#   constraint - primary key and unique constraint indexes
+#   all        - every index type the tool supports; note that primary key and
+#                unique indexes are still excluded (see README)
+index-type = "btree"  # Built-in default: "btree"
 
 # Maintenance settings
-maintenance-work-mem-gb = 2
-max-parallel-maintenance-workers = 1
-maintenance-io-concurrency = 10
-lock-timeout-seconds = 0
+maintenance-work-mem-gb = 2  # Built-in default: 1
+max-parallel-maintenance-workers = 1  # Built-in default: 2 (0 = PostgreSQL default)
+maintenance-io-concurrency = 10  # Built-in default: 10
+lock-timeout-seconds = 0  # Built-in default: 0 (no lock timeout)
 
 # Logging
-log-file = "reindexer.log"
+log-file = "reindexer.log"  # Built-in default: "reindexer.log"
+# log-format = "text"  # "text" or "json". Built-in default: "text"
+# log-statement = "all"  # "all", "none", "ddl" or "mod". Built-in default: "all"
 
 # Optional settings
-# reindex-only-bloated = 15  # Only reindex indexes with bloat >= 15%
+# reindex-only-bloated = 15  # Only reindex indexes with estimated bloat >= 15% (estimate, not measured)
 # tablespace = "fast_ssd"  # Optional: REINDEX ... TABLESPACE target (PG14+, must already exist)
-concurrently = true
-clean-orphaned-indexes = false
-# comment = true  # Optional: adds a COMMENT ON INDEX noting the reindex time
+concurrently = true  # Built-in default: true
+clean-orphaned-indexes = false  # Built-in default: false
+# comment = true  # Optional: adds a COMMENT ON INDEX noting the reindex time. Built-in default: false
+# ask-confirmation = false  # Built-in default: false. Prompt with an index count before starting
+# include-partitions = false  # Built-in default: false. Also reindex indexes of partitions
+# analyze-tables = "public.users,orders"  # Built-in default: none. ANALYZE these tables after reindexing
+
+# Replica lag throttling (requires streaming replicas visible in pg_stat_replication)
+# max-replica-lag-bytes = 104857600  # Built-in default: unset (no throttling). Pause new work above this lag
+# max-replica-lag-wait-secs = 1800  # Built-in default: 1800. Stop workers if lag stays above the limit this long
+
+# Pacing
+# pacing-ms = 10  # Built-in default: 10. Sleep before each index acquisition
 
 # SSL settings
-ssl = false
-ssl-self-signed = false
+sslmode = "disable"  # "disable" (default), "require", "verify-ca" or "verify-full"
 # ssl-ca-cert = "/path/to/ca-cert.pem"
 # ssl-client-cert = "/path/to/client-cert.pem"
 # ssl-client-key = "/path/to/client-key.pem"
 
 # Other settings
 # exclude-indexes = "idx_users_email,idx_orders_created_at"
-resume = false
-silence-mode = false
-# order-by-size = "asc"  # "asc" or "desc"
-
+resume = false  # Built-in default: false
+silence-mode = false  # Built-in default: false
+# order-by-size = "asc"  # "asc" or "desc". Built-in default: ascending
