@@ -231,15 +231,18 @@ impl std::str::FromStr for LogStatement {
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
     pub index_info: IndexInfo,
+    /// Position in the list the run was given; workers take the lowest pending one first
+    pub seq: usize,
     pub status: IndexStatus,
     pub assigned_worker: Option<usize>,
     pub lock_acquired_at: Option<std::time::Instant>,
 }
 
 impl IndexEntry {
-    pub fn new(index_info: IndexInfo) -> Self {
+    pub fn new(index_info: IndexInfo, seq: usize) -> Self {
         Self {
             index_info,
+            seq,
             status: IndexStatus::Pending,
             assigned_worker: None,
             lock_acquired_at: None,
@@ -265,7 +268,7 @@ impl IndexMemoryTable {
 
     pub fn add_index(&mut self, index_info: IndexInfo) {
         let key = format!("{}.{}", index_info.schema_name, index_info.index_name);
-        let entry = IndexEntry::new(index_info);
+        let entry = IndexEntry::new(index_info, self.indexes.len());
         self.indexes.insert(key, entry);
     }
 

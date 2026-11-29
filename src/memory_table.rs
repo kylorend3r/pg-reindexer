@@ -33,22 +33,20 @@ impl SharedIndexMemoryTable {
     ) -> Option<IndexInfo> {
         let mut table = self.inner.lock().await;
 
-        // Find a pending index whose table is not locked
-        let mut candidate_index_key = None;
-
-        // First pass: find a candidate index
-        for (index_key, entry) in &table.indexes {
-            if entry.status == IndexStatus::Pending {
-                let table_key = table
-                    .get_table_key(&entry.index_info.schema_name, &entry.index_info.table_name);
-
-                // Check if table is already locked
-                if !table.table_locks.contains_key(&table_key) {
-                    candidate_index_key = Some(index_key.clone());
-                    break;
-                }
-            }
-        }
+        // The first pending index, in the order the run was given, whose table is not locked.
+        // The map itself has no order, so the sequence number decides.
+        let candidate_index_key = table
+            .indexes
+            .iter()
+            .filter(|(_, entry)| {
+                entry.status == IndexStatus::Pending
+                    && !table.table_locks.contains_key(&table.get_table_key(
+                        &entry.index_info.schema_name,
+                        &entry.index_info.table_name,
+                    ))
+            })
+            .min_by_key(|(_, entry)| entry.seq)
+            .map(|(key, _)| key.clone());
 
         // Second pass: try to acquire the candidate
         if let Some(index_key) = candidate_index_key {
@@ -207,3 +205,61 @@ impl Clone for SharedIndexMemoryTable {
     }
 }
 
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use crate::types::LogFormat;
+
+    fn index(table: &str, name: &str) -> IndexInfo {
+        IndexInfo {
+            schema_name: "s".into(),
+            index_name: name.into(),
+            index_type: "btree".into(),
+            table_name: table.into(),
+            size_bytes: None,
+            parent_table_name: None,
+        }
+    }
+
+    fn quiet_logger() -> logging::Logger {
+        logging::Logger::new("/dev/null".into(), true, LogFormat::Text)
+    }
+
+    #[tokio::test]
+    async fn indexes_are_acquired_in_the_given_order() {
+        // Names are deliberately not alphabetical, so neither hashing nor sorting can pass by luck
+        let names: Vec<String> = (0..50).map(|i| format!("idx_{}", (i * 37) % 50)).collect();
+        let table = SharedIndexMemoryTable::new();
+        table
+            .initialize_with_indexes(names.iter().map(|n| index(n, n)).collect())
+            .await;
+        let logger = quiet_logger();
+        let mut taken = Vec::new();
+        while let Some(info) = table.try_acquire_index_for_worker(0, &logger).await {
+            table
+                .release_index_and_mark_completed(&info.schema_name, &info.index_name, &info.table_name, 0, &logger)
+                .await;
+            taken.push(info.index_name);
+        }
+        assert_eq!(taken, names);
+    }
+
+    #[tokio::test]
+    async fn a_locked_table_is_passed_over_for_the_next_in_order() {
+        let table = SharedIndexMemoryTable::new();
+        table
+            .initialize_with_indexes(vec![index("a", "a1"), index("a", "a2"), index("b", "b1"), index("c", "c1")])
+            .await;
+        let logger = quiet_logger();
+        let first = table.try_acquire_index_for_worker(0, &logger).await.unwrap();
+        let second = table.try_acquire_index_for_worker(1, &logger).await.unwrap();
+        assert_eq!((first.index_name.as_str(), second.index_name.as_str()), ("a1", "b1"));
+
+        table
+            .release_index_and_mark_completed("s", "a1", "a", 0, &logger)
+            .await;
+        let third = table.try_acquire_index_for_worker(0, &logger).await.unwrap();
+        assert_eq!(third.index_name, "a2", "once its table is free, the earlier entry comes next");
+    }
+}

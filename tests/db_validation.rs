@@ -1988,3 +1988,202 @@ async fn test_long_txn_sigint_while_waiting_stops_promptly() -> Result<()> {
     assert_eq!(before, after, "nothing may be rebuilt after the interrupt (total {:?})", started.elapsed());
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Dry run must change nothing and preview what a real run would do; indexes are
+// processed in the requested order. All run the binary with one thread.
+// ---------------------------------------------------------------------------
+
+/// `schema` with one table per entry of `rows`, each with an index `idx_<position>`.
+/// Names are in an order unrelated to size, so name order cannot pass an ordering test.
+async fn create_sized_indexes(client: &Client, schema: &str, rows: &[i32]) -> Result<()> {
+    drop_test_schema(client, schema).await?;
+    create_test_schema(client, schema).await?;
+    for (i, n) in rows.iter().enumerate() {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {schema}.t{i} AS SELECT g AS id FROM generate_series(1, {n}) g;
+                 CREATE INDEX idx_{i} ON {schema}.t{i} (id);"
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Every column of every saved resume row of `schema`, as text
+async fn saved_state(client: &Client, schema: &str) -> Result<Vec<String>> {
+    Ok(client
+        .query(
+            "SELECT s::text FROM reindexer.reindex_state s WHERE schema_name = $1 ORDER BY index_name",
+            &[&schema],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+}
+
+/// Replaces the saved resume rows of `schema` with `(index, state)`, inserted in the given order
+async fn seed_state(client: &Client, schema: &str, rows: &[(&str, &str)]) -> Result<()> {
+    client
+        .execute("DELETE FROM reindexer.reindex_state WHERE schema_name = $1", &[&schema])
+        .await?;
+    for (index, state) in rows {
+        let table = index.replace("idx_", "t");
+        client
+            .execute(
+                "INSERT INTO reindexer.reindex_state (schema_name, table_name, index_name, index_type, state, session_id)
+                 VALUES ($1, $2, $3, 'btree', $4, 'earlier-session')",
+                &[&schema, &table, index, state],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Creates the tool's own tables by running once against an empty schema
+async fn ensure_tool_tables(client: &Client) -> Result<()> {
+    let schema = "dry_bootstrap";
+    create_sized_indexes(client, schema, &[10]).await?;
+    let run = run_reindexer(schema, &[]).await?;
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    drop_test_schema(client, schema).await?;
+    Ok(())
+}
+
+/// Index names in the SQL a dry run says it would execute
+fn previewed(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|l| l.contains("] REINDEX "))
+        .filter_map(|l| l.rsplit('"').nth(1).map(str::to_string))
+        .collect()
+}
+
+/// Index names in the order workers picked them up
+fn processed(log: &str, schema: &str) -> Vec<String> {
+    let marker = format!("acquired index {schema}.");
+    log.lines()
+        .filter_map(|l| l.split(&marker).nth(1))
+        .filter_map(|rest| rest.split_whitespace().next().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_dry_run_leaves_saved_resume_state_untouched() -> Result<()> {
+    let client = create_test_connection().await?;
+    ensure_tool_tables(&client).await?;
+    let schema = "dry_state";
+    create_sized_indexes(&client, schema, &[100, 100, 100]).await?;
+
+    for (label, rows, args) in [
+        ("plain, pending rows", vec![("idx_0", "completed"), ("idx_1", "pending"), ("idx_2", "failed")], vec!["--dry-run"]),
+        ("resume, pending rows", vec![("idx_0", "completed"), ("idx_1", "pending"), ("idx_2", "in_progress")], vec!["--dry-run", "--resume"]),
+        ("resume, nothing pending", vec![("idx_0", "completed")], vec!["--dry-run", "--resume"]),
+        ("plain, no rows", vec![], vec!["--dry-run"]),
+        ("resume, no rows", vec![], vec!["--dry-run", "--resume"]),
+    ] {
+        seed_state(&client, schema, &rows).await?;
+        let before = saved_state(&client, schema).await?;
+        let run = run_reindexer(schema, &args).await?;
+        let after = saved_state(&client, schema).await?;
+        assert_eq!(run.code, Some(0), "{label}: {}", run.log);
+        assert_eq!(before, after, "{label}: dry run must not change saved state");
+    }
+
+    seed_state(&client, schema, &[]).await?;
+    drop_test_schema(&client, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_dry_run_resume_previews_what_resume_processes() -> Result<()> {
+    let client = create_test_connection().await?;
+    ensure_tool_tables(&client).await?;
+    let schema = "dry_resume";
+    create_sized_indexes(&client, schema, &[100, 100, 100, 100]).await?;
+
+    for rows in [
+        // pending work: only the unfinished rows, in the order they were saved
+        vec![("idx_2", "pending"), ("idx_0", "completed"), ("idx_3", "failed"), ("idx_1", "pending")],
+        // nothing pending: a new session from discovery without the finished indexes
+        vec![("idx_0", "completed"), ("idx_2", "skipped")],
+    ] {
+        // --resume looks for pending rows in every schema, so start from an empty table
+        client.execute("DELETE FROM reindexer.reindex_state", &[]).await?;
+        seed_state(&client, schema, &rows).await?;
+        let preview = run_reindexer(schema, &["--dry-run", "--resume"]).await?;
+        let real = run_reindexer(schema, &["--resume"]).await?;
+        assert_eq!(real.code, Some(0), "{}", real.log);
+        assert_eq!(previewed(&preview.log), processed(&real.log, schema), "state {rows:?}\n{}", preview.log);
+        assert!(!processed(&real.log, schema).is_empty(), "{}", real.log);
+    }
+
+    // Pending work in another schema only: a real resume does nothing here, and the preview agrees
+    client.execute("DELETE FROM reindexer.reindex_state", &[]).await?;
+    seed_state(&client, schema, &[("idx_0", "completed")]).await?;
+    seed_state(&client, "dry_resume_other", &[("idx_0", "pending")]).await?;
+    let preview = run_reindexer(schema, &["--dry-run", "--resume"]).await?;
+    let real = run_reindexer(schema, &["--resume"]).await?;
+    assert_eq!(previewed(&preview.log), processed(&real.log, schema), "{}", preview.log);
+    assert!(processed(&real.log, schema).is_empty(), "{}", real.log);
+    client.execute("DELETE FROM reindexer.reindex_state", &[]).await?;
+
+    // The saved order, not alphabetical order, is the resume order
+    seed_state(&client, schema, &[("idx_2", "pending"), ("idx_3", "pending"), ("idx_1", "pending")]).await?;
+    let real = run_reindexer(schema, &["--resume"]).await?;
+    assert_eq!(processed(&real.log, schema), ["idx_2", "idx_3", "idx_1"], "{}", real.log);
+
+    seed_state(&client, schema, &[]).await?;
+    drop_test_schema(&client, schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_dry_run_applies_the_same_filters_as_a_real_run() -> Result<()> {
+    let client = create_test_connection().await?;
+    ensure_tool_tables(&client).await?;
+    let schema = "dry_filters";
+    create_sized_indexes(&client, schema, &[100, 100]).await?;
+    client
+        .batch_execute(&format!("CREATE INDEX idx_left_ccnew ON {schema}.t0 (id)"))
+        .await?;
+    let logbook_sql = "SELECT count(*) FROM reindexer.reindex_logbook WHERE schema_name = $1";
+    let before: i64 = client.query_one(logbook_sql, &[&schema]).await?.get(0);
+
+    let preview = run_reindexer(schema, &["--dry-run", "--exclude-indexes", "idx_1"]).await?;
+    let after: i64 = client.query_one(logbook_sql, &[&schema]).await?.get(0);
+    let real = run_reindexer(schema, &["--exclude-indexes", "idx_1"]).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(previewed(&preview.log), ["idx_0"], "{}", preview.log);
+    assert_eq!(processed(&real.log, schema), ["idx_0"], "{}", real.log);
+    assert_eq!(before, after, "a dry run must not write logbook rows");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_order_by_size_is_honoured_when_processing() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "order_size";
+    // idx_0..idx_7: sizes deliberately shuffled relative to the names
+    let rows = [90_000, 10_000, 130_000, 50_000, 150_000, 30_000, 110_000, 70_000];
+    let ascending = ["idx_1", "idx_5", "idx_3", "idx_7", "idx_0", "idx_6", "idx_2", "idx_4"];
+    let descending: Vec<&str> = ascending.iter().rev().copied().collect();
+
+    for (args, expected) in [
+        (vec!["--order-by-size", "asc"], ascending.to_vec()),
+        (vec!["--order-by-size", "desc"], descending),
+        (vec![], ascending.to_vec()), // documented default: smallest first
+    ] {
+        create_sized_indexes(&client, schema, &rows).await?;
+        let run = run_reindexer(schema, &args).await?;
+        assert_eq!(run.code, Some(0), "{}", run.log);
+        assert_eq!(processed(&run.log, schema), expected, "args {args:?}\n{}", run.log);
+    }
+    drop_test_schema(&client, schema).await?;
+    Ok(())
+}

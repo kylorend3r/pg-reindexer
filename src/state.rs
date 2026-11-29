@@ -223,6 +223,7 @@ pub async fn load_pending_indexes(
     schema_name: &str,
     table_name: Option<&str>,
 ) -> Result<Vec<IndexInfo>> {
+    // Rows were inserted in processing order, so ordering by id resumes in that same order
     let query = if table_name.is_some() {
         r#"
         SELECT schema_name, table_name, index_name, index_type
@@ -230,7 +231,7 @@ pub async fn load_pending_indexes(
         WHERE schema_name = $1 
         AND table_name = $2
         AND state NOT IN ('completed', 'skipped')
-        ORDER BY index_name
+        ORDER BY id
         "#
     } else {
         r#"
@@ -238,7 +239,7 @@ pub async fn load_pending_indexes(
         FROM reindexer.reindex_state
         WHERE schema_name = $1 
         AND state NOT IN ('completed', 'skipped')
-        ORDER BY index_name
+        ORDER BY id
         "#
     };
 
