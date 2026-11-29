@@ -1119,3 +1119,186 @@ async fn test_validate_tablespace_missing_errors() -> Result<()> {
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Long-transaction blocking rule (spike for the long-transaction check).
+// Which open transactions make REINDEX INDEX CONCURRENTLY wait? Measured on PG16.
+// Timing-based: each holder is kept open for 4 seconds, so margins are generous.
+// Run with --test-threads=1 (REINDEX CONCURRENTLY waits for every older snapshot).
+// ---------------------------------------------------------------------------
+
+/// Opens a session, runs `setup` (may leave a transaction open), keeps it idle for `hold_secs`,
+/// then runs `finish` (for example COMMIT or ROLLBACK PREPARED). Returns a handle to await.
+async fn hold_open(
+    dbname: &str,
+    setup: &'static str,
+    hold_secs: u64,
+    finish: &'static str,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let client = connect_to(dbname).await?;
+    let handle = tokio::spawn(async move {
+        let _ = client.batch_execute(setup).await;
+        tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
+        let _ = client.batch_execute(finish).await;
+    });
+    // Let the holder take its snapshot / locks before the rebuild starts
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    Ok(handle)
+}
+
+/// Creates `schema.table` with 20,000 rows and an index `idx_<table>` and `other` table.
+async fn create_rebuild_target(client: &Client, schema: &str, table: &str) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE;
+             CREATE SCHEMA \"{schema}\";
+             CREATE TABLE \"{schema}\".\"{table}\" (id int, v text);
+             INSERT INTO \"{schema}\".\"{table}\" SELECT g, md5(g::text) FROM generate_series(1, 20000) g;
+             CREATE INDEX \"idx_{table}\" ON \"{schema}\".\"{table}\" (id);
+             CREATE TABLE \"{schema}\".other (id int);"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Runs `REINDEX INDEX CONCURRENTLY` with a statement timeout; returns elapsed seconds and the result.
+async fn timed_reindex(client: &Client, schema: &str, table: &str, timeout_secs: u64) -> (f64, bool) {
+    client
+        .batch_execute(&format!("SET statement_timeout = '{}s'", timeout_secs))
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let ok = client
+        .batch_execute(&format!("REINDEX INDEX CONCURRENTLY \"{schema}\".\"idx_{table}\""))
+        .await
+        .is_ok();
+    (start.elapsed().as_secs_f64(), ok)
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_long_txn_rr_snapshot_in_same_db_blocks_rebuild() -> Result<()> {
+    let (_, _, database, _, _) = get_db_config();
+    let client = create_test_connection().await?;
+    create_rebuild_target(&client, "lt_rr", "t").await?;
+    let holder = hold_open(
+        &database,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lt_rr.t;",
+        4,
+        "COMMIT",
+    )
+    .await?;
+    let (elapsed, ok) = timed_reindex(&client, "lt_rr", "t", 30).await;
+    holder.await?;
+    drop_test_schema(&client, "lt_rr").await?;
+    assert!(ok && elapsed >= 2.5, "REINDEX should wait for the snapshot (elapsed {elapsed:.2}s, ok {ok})");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_long_txn_xid_only_does_not_block_rebuild() -> Result<()> {
+    let (_, _, database, _, _) = get_db_config();
+    let client = create_test_connection().await?;
+    create_rebuild_target(&client, "lt_xid", "t").await?;
+    let holder = hold_open(
+        &database,
+        "BEGIN; INSERT INTO lt_xid.other VALUES (1);",
+        4,
+        "COMMIT",
+    )
+    .await?;
+    let (elapsed, ok) = timed_reindex(&client, "lt_xid", "t", 30).await;
+    holder.await?;
+    drop_test_schema(&client, "lt_xid").await?;
+    assert!(ok && elapsed < 2.0, "an open transaction with only an XID must not block (elapsed {elapsed:.2}s)");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_long_txn_other_database_does_not_block_rebuild() -> Result<()> {
+    let (_, _, database, _, _) = get_db_config();
+    let other = "reindexer_lt_other_db";
+    let client = create_test_connection().await?;
+    client.execute(&format!("DROP DATABASE IF EXISTS \"{other}\" WITH (FORCE)"), &[]).await?;
+    client.execute(&format!("CREATE DATABASE \"{other}\""), &[]).await?;
+    create_rebuild_target(&client, "lt_db", "t").await?;
+    let holder = hold_open(
+        other,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;",
+        4,
+        "COMMIT",
+    )
+    .await?;
+    let (elapsed, ok) = timed_reindex(&client, "lt_db", "t", 30).await;
+    holder.await?;
+    drop_test_schema(&client, "lt_db").await?;
+    client.execute(&format!("DROP DATABASE IF EXISTS \"{other}\" WITH (FORCE)"), &[]).await?;
+    assert!(ok && elapsed < 2.0, "a snapshot in another database must not block (elapsed {elapsed:.2}s)");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_long_txn_prepared_with_table_lock_blocks_until_resolved() -> Result<()> {
+    let client = create_test_connection().await?;
+    create_rebuild_target(&client, "lt_prep", "t").await?;
+    client
+        .batch_execute("BEGIN; LOCK TABLE lt_prep.t IN SHARE MODE; PREPARE TRANSACTION 'lt_prep_gid';")
+        .await?;
+
+    // Blocked while the prepared transaction is unresolved: the statement times out
+    let (blocked_for, ok_blocked) = timed_reindex(&client, "lt_prep", "t", 3).await;
+    client.batch_execute("ROLLBACK PREPARED 'lt_prep_gid'").await?;
+    let (_, ok_after) = timed_reindex(&client, "lt_prep", "t", 30).await;
+
+    drop_test_schema(&client, "lt_prep").await?;
+    assert!(!ok_blocked && blocked_for >= 2.5, "prepared xact with a table lock must block (elapsed {blocked_for:.2}s)");
+    assert!(ok_after, "REINDEX should succeed after ROLLBACK PREPARED");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_long_txn_prepared_on_other_table_does_not_block() -> Result<()> {
+    let client = create_test_connection().await?;
+    create_rebuild_target(&client, "lt_prep2", "t").await?;
+    client
+        .batch_execute("BEGIN; INSERT INTO lt_prep2.other VALUES (1); PREPARE TRANSACTION 'lt_prep2_gid';")
+        .await?;
+    let (elapsed, ok) = timed_reindex(&client, "lt_prep2", "t", 30).await;
+    client.batch_execute("ROLLBACK PREPARED 'lt_prep2_gid'").await?;
+    drop_test_schema(&client, "lt_prep2").await?;
+    assert!(ok && elapsed < 2.0, "prepared xact on another table must not block (elapsed {elapsed:.2}s)");
+    Ok(())
+}
+
+/// Connects to `dbname` on the test server; the connection task runs in the background.
+async fn connect_to(dbname: &str) -> Result<Client> {
+    let (host, port, _database, user, password) = get_db_config();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host={} port={} dbname={} user={} password={}", host, port, dbname, user, password),
+        NoTls,
+    )
+    .await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_long_txn_read_committed_table_lock_blocks_rebuild() -> Result<()> {
+    let (_, _, database, _, _) = get_db_config();
+    let client = create_test_connection().await?;
+    create_rebuild_target(&client, "lt_rc", "t").await?;
+    // READ COMMITTED, one statement on the table, then idle: no snapshot kept, but the lock is held
+    let holder = hold_open(&database, "BEGIN; SELECT count(*) FROM lt_rc.t;", 4, "COMMIT").await?;
+    let (elapsed, ok) = timed_reindex(&client, "lt_rc", "t", 30).await;
+    holder.await?;
+    drop_test_schema(&client, "lt_rc").await?;
+    assert!(ok && elapsed >= 2.5, "a relation lock on the table must block (elapsed {elapsed:.2}s)");
+    Ok(())
+}
