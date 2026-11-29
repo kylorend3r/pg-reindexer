@@ -85,6 +85,10 @@ pub struct PlanArgs {
     pub output: Option<String>,
 }
 
+/// Top-level keys the plan subcommand reads from a TOML file, in addition to `CONFIG_FILE_KEYS`.
+/// A unit test below keeps this list in sync with `PlanConfig`.
+pub const PLAN_CONFIG_KEYS: &[&str] = &["sort-by", "format", "output"];
+
 /// TOML config subset recognised by the plan subcommand
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -111,6 +115,17 @@ fn load_plan_config(path: &str) -> Result<PlanConfig> {
     }
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read configuration file: {}", path))?;
+
+    // Warn on stderr so stdout stays clean JSON/CSV. Keys used by the main run are accepted
+    // here too, because one config file is often shared between the two commands.
+    let known: Vec<&str> = crate::config::CONFIG_FILE_KEYS
+        .iter()
+        .chain(PLAN_CONFIG_KEYS.iter())
+        .copied()
+        .collect();
+    for unknown in crate::config::find_unknown_config_keys(&content, &known) {
+        eprintln!("Warning: {}", crate::config::unknown_key_warning(path, &unknown));
+    }
     toml::from_str::<PlanConfig>(&content)
         .with_context(|| format!("Failed to parse TOML configuration file: {}", path))
 }
@@ -414,5 +429,46 @@ pub async fn run_plan(mut args: PlanArgs) -> Result<()> {
                 PlanOutputFormat::Csv => output_csv(&ranked, &mut locked),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_config_key_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn plan_only_keys_match_plan_config_struct() {
+        // Full struct literal (no `..`): a new PlanConfig field must be listed here too.
+        let cfg = PlanConfig {
+            host: Some("h".into()),
+            port: Some(5432),
+            database: Some("d".into()),
+            username: Some("u".into()),
+            password: Some("p".into()),
+            schema: Some("s".into()),
+            discover_all_schemas: Some(false),
+            sslmode: Some("disable".into()),
+            ssl_ca_cert: Some("c".into()),
+            ssl_client_cert: Some("c".into()),
+            ssl_client_key: Some("k".into()),
+            sort_by: Some("bloat".into()),
+            format: Some("json".into()),
+            output: Some("o".into()),
+        };
+        let struct_keys: BTreeSet<String> = toml::Value::try_from(cfg)
+            .unwrap()
+            .as_table()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let plan_only: BTreeSet<String> = struct_keys
+            .iter()
+            .filter(|k| !crate::config::CONFIG_FILE_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        let listed: BTreeSet<String> = PLAN_CONFIG_KEYS.iter().map(|k| k.to_string()).collect();
+        assert_eq!(listed, plan_only, "PLAN_CONFIG_KEYS must list the PlanConfig keys not in CONFIG_FILE_KEYS");
     }
 }

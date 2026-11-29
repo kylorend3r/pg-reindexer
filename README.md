@@ -181,7 +181,7 @@ pg-reindexer --config config.toml
 pg-reindexer --config config.toml --threads 8
 ```
 
-See `config.example.toml` in the repository for a complete reference. Configuration precedence: CLI arguments → config file → environment variables → defaults.
+See `config.example.toml` in the repository for a complete reference. Configuration precedence: CLI arguments → config file → environment variables → defaults. A key the tool does not recognise is reported as a warning (with a suggestion when a known key is close) and otherwise ignored, so a misspelt key does not silently change behaviour without a message.
 
 ## Environment Variables
 
@@ -263,6 +263,24 @@ Options:
 | `all` | Every index that is neither a primary key nor a unique index, whatever its access method |
 
 Primary key and unique indexes are never selected by `btree` or `all`. Use `constraint` to reindex them.
+
+### Long-Running Transactions
+
+Before each index, pg-reindexer looks for transactions in the current database that have been open longer than `--max-transaction-age-seconds` (default 1800, 30 minutes). Only transactions that can stall a rebuild are counted: sessions holding a snapshot or a relation lock, and prepared transactions. A session with only an XID open does not count, and sessions in other databases do not count.
+
+What happens is set by `--long-transaction-action`:
+
+| Value | Behaviour |
+|---|---|
+| `wait` (default) | Pause picking up new indexes and re-check every 2 seconds. If the transaction is still open after `--long-transaction-wait-secs` (default 60) of continuous waiting, the run stops: remaining indexes are marked skipped, nothing more is reindexed, and the process exits with code **3**. Resume with `--resume`. |
+| `warn` | Log the offending sessions (at most once a minute) and carry on. |
+| `abort` | Refuse to start if one is found at the start of the run, or stop before the next index otherwise. Exit code 3. |
+
+**Behaviour change:** with the default `wait`, a run on a database where a transaction older than 30 minutes is open now pauses for 60 seconds and then stops with code 3, where earlier versions carried on (and could stall inside `REINDEX`). Use `--long-transaction-action warn` to restore the old "never stops" behaviour, or `--max-transaction-age-seconds 0` to turn the check off.
+
+The log names each offender by process id, user, application, client address, state and age. Query text is never logged. Sessions of roles that cannot see other users' activity are reported as "not visible to this role"; the check never reports a clean result it could not observe. Grant `pg_read_all_stats` or `pg_monitor` to see every session. Prepared transactions are never resolved by pg-reindexer: a DBA must run `COMMIT PREPARED` or `ROLLBACK PREPARED`.
+
+`--dry-run` runs the check and reports what a real run would do.
 
 ### Lock Timeout
 
