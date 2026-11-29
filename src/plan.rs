@@ -193,38 +193,32 @@ fn parse_sort_criteria(sort_by: &str) -> Result<Vec<SortBy>> {
         .collect()
 }
 
+/// First server version whose pg_stat_user_indexes has last_idx_scan
+const PG_VERSION_WITH_LAST_IDX_SCAN: i32 = 160000;
+
 async fn query_plan_indexes(
     client: &tokio_postgres::Client,
     schemas: &[String],
 ) -> Result<Vec<PlanIndexInfo>> {
-    let mut use_compat = false;
     let mut all_rows: Vec<PlanIndexInfo> = Vec::new();
 
-    for schema in schemas {
-        let query = if use_compat {
-            GET_PLAN_INDEXES_COMPAT
-        } else {
-            GET_PLAN_INDEXES
-        };
+    // pg_stat_user_indexes.last_idx_scan exists from PostgreSQL 16
+    let version_num: i32 = client
+        .query_one(crate::queries::GET_PG_VERSION_NUM, &[])
+        .await
+        .context("Failed to read the PostgreSQL server version")?
+        .get(0);
+    let query = if version_num >= PG_VERSION_WITH_LAST_IDX_SCAN {
+        GET_PLAN_INDEXES
+    } else {
+        GET_PLAN_INDEXES_COMPAT
+    };
 
-        let result = client.query(query, &[schema]).await;
-        let rows = match result {
-            Ok(r) => r,
-            Err(ref e) if e.to_string().contains("last_idx_scan") => {
-                use_compat = true;
-                client
-                    .query(GET_PLAN_INDEXES_COMPAT, &[schema])
-                    .await
-                    .with_context(|| {
-                        format!("Failed to query index plan data for schema '{}'", schema)
-                    })?
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(e)).with_context(|| {
-                    format!("Failed to query index plan data for schema '{}'", schema)
-                })
-            }
-        };
+    for schema in schemas {
+        let rows = client
+            .query(query, &[schema])
+            .await
+            .with_context(|| format!("Failed to query index plan data for schema '{}'", schema))?;
 
         for row in rows {
             all_rows.push(PlanIndexInfo {

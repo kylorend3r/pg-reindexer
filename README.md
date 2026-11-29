@@ -74,7 +74,7 @@ Or download a prebuilt binary from the [Releases page](https://github.com/kylore
 ### Requirements
 
 - **PostgreSQL 12+** for the default mode (`REINDEX INDEX CONCURRENTLY`). Use `--concurrently false` for plain `REINDEX`.
-- **PostgreSQL 13+** for full `plan` output (the last-scan column). On 12 and older, `plan` uses a compatible query and reports `last_scan` as null.
+- **PostgreSQL 16+** for full `plan` output (the last-scan column). On 15 and older, `plan` uses a compatible query and reports `last_scan` as null, so the `age` criterion cannot tell indexes apart.
 - **PostgreSQL 14+** for `--tablespace` and for `ANALYZE (SKIP_LOCKED)` in `--analyze-tables`. Older versions fall back to plain `ANALYZE`.
 
 ## Usage Examples

@@ -401,7 +401,7 @@ pub const GET_PARTITIONED_TABLES_IN_SCHEMA: &str = r#"
     ORDER BY c.relname;
 "#;
 
-/// Bulk index metadata query for the plan subcommand (PostgreSQL 13+)
+/// Bulk index metadata query for the plan subcommand (PostgreSQL 16+, for last_idx_scan)
 /// Returns per-schema index data including size, scan stats, bloat estimate, and last-scan age.
 /// Parameter: $1 = schema name
 pub const GET_PLAN_INDEXES: &str = concat!(
@@ -432,7 +432,7 @@ pub const GET_PLAN_INDEXES: &str = concat!(
 "#
 );
 
-/// Fallback variant for PostgreSQL < 13 which lacks the last_idx_scan column.
+/// Fallback variant for PostgreSQL < 16 which lacks the last_idx_scan column.
 /// Identical to GET_PLAN_INDEXES but returns NULL for last_scan and last_idx_scan_epoch.
 pub const GET_PLAN_INDEXES_COMPAT: &str = concat!(
     r#"
