@@ -1121,6 +1121,216 @@ async fn test_validate_tablespace_missing_errors() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Bloat ratio must come from the named index (K1): two schemas may hold indexes
+// with the same name, and the schemas are not on search_path.
+// ---------------------------------------------------------------------------
+
+/// The bloat figure the query should produce for `schema.index`, computed from that index's own OIDs.
+async fn expected_bloat_ratio(client: &Client, schema: &str, index: &str) -> Result<f64> {
+    let row = client
+        .query_one(
+            "SELECT round(
+                 ((i.relpages::numeric / NULLIF(t.relpages, 0)) * 100)
+                 - ((pg_relation_size(i.oid)::numeric / NULLIF(pg_relation_size(t.oid), 0)) * 100)
+             , 2)::float8
+             FROM pg_index x
+             JOIN pg_class i ON i.oid = x.indexrelid
+             JOIN pg_class t ON t.oid = x.indrelid
+             JOIN pg_namespace n ON n.oid = i.relnamespace
+             WHERE n.nspname = $1 AND i.relname = $2",
+            &[&schema, &index],
+        )
+        .await?;
+    Ok(row.get::<_, Option<f64>>(0).unwrap_or(0.0))
+}
+
+/// Creates `schema.table` with an index named `index` holding `rows` rows, then deletes half of them
+/// so the index has something to measure.
+async fn create_bloated_index(client: &Client, schema: &str, index: &str, rows: i32) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\";
+             CREATE TABLE \"{schema}\".t (id int, v text);
+             CREATE INDEX \"{index}\" ON \"{schema}\".t (id);
+             INSERT INTO \"{schema}\".t SELECT g, md5(g::text) FROM generate_series(1, {rows}) g;
+             DELETE FROM \"{schema}\".t WHERE id % 2 = 0;
+             ANALYZE \"{schema}\".t;"
+        ))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_ratio_reads_the_named_schemas_index() -> Result<()> {
+    let client = create_test_connection().await?;
+    let (a, b, idx) = ("bloat_k1_a", "bloat_k1_b", "idx_bloat_same_name");
+    for s in [a, b] {
+        drop_test_schema(&client, s).await?;
+    }
+    create_bloated_index(&client, a, idx, 200_000).await?;
+    create_bloated_index(&client, b, idx, 1_000).await?;
+
+    let ratio_a = pg_reindexer::index_operations::get_index_bloat_ratio(&client, a, idx).await?;
+    let ratio_b = pg_reindexer::index_operations::get_index_bloat_ratio(&client, b, idx).await?;
+    let expected_a = expected_bloat_ratio(&client, a, idx).await?;
+    let expected_b = expected_bloat_ratio(&client, b, idx).await?;
+
+    for s in [a, b] {
+        drop_test_schema(&client, s).await?;
+    }
+
+    assert!((ratio_a - expected_a).abs() < 0.005, "schema {a}: got {ratio_a}, expected {expected_a}");
+    assert!((ratio_b - expected_b).abs() < 0.005, "schema {b}: got {ratio_b}, expected {expected_b}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_ratio_quoted_and_dotted_names() -> Result<()> {
+    let client = create_test_connection().await?;
+    let (schema, idx) = ("Bloat.Mixed Case", "Idx.Mixed Case");
+    drop_test_schema(&client, schema).await?;
+    create_bloated_index(&client, schema, idx, 50_000).await?;
+
+    let got = pg_reindexer::index_operations::get_index_bloat_ratio(&client, schema, idx).await;
+    let expected = expected_bloat_ratio(&client, schema, idx).await;
+
+    drop_test_schema(&client, schema).await?;
+
+    let (got, expected) = (got?, expected?);
+    assert!((got - expected).abs() < 0.005, "got {got}, expected {expected}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_ratio_missing_index_is_zero() -> Result<()> {
+    let client = create_test_connection().await?;
+    let ratio = pg_reindexer::index_operations::get_index_bloat_ratio(
+        &client,
+        "public",
+        "no_such_index_for_bloat_test",
+    )
+    .await?;
+    assert_eq!(ratio, 0.0);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Active-vacuum check (K2): only a manual VACUUM in the database being reindexed
+// counts. A vacuum in another database does not block REINDEX here.
+// ---------------------------------------------------------------------------
+
+/// Connection string for the test server, with the database name replaced by `dbname`.
+fn connection_string_for(dbname: &str) -> String {
+    let (host, port, _database, user, password) = get_db_config();
+    format!(
+        "host={} port={} dbname={} user={} password={}",
+        host, port, dbname, user, password
+    )
+}
+
+/// Connects to `dbname` and returns the client; the connection task runs in the background.
+async fn connect_to(dbname: &str) -> Result<Client> {
+    let (client, connection) = tokio_postgres::connect(&connection_string_for(dbname), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+/// Starts a `VACUUM` on `schema.table` in `dbname` that waits on a lock held for a few seconds,
+/// so the vacuum stays visible in pg_stat_activity as an active `VACUUM` statement.
+/// Returns the join handles for the lock holder and the vacuum.
+async fn start_blocked_vacuum(
+    dbname: &str,
+    schema: &str,
+    table: &str,
+) -> Result<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)> {
+    let setup = connect_to(dbname).await?;
+    setup
+        .batch_execute(&format!(
+            "CREATE SCHEMA IF NOT EXISTS \"{schema}\";
+             DROP TABLE IF EXISTS \"{schema}\".\"{table}\";
+             CREATE TABLE \"{schema}\".\"{table}\" (id int);
+             INSERT INTO \"{schema}\".\"{table}\" SELECT generate_series(1, 1000);"
+        ))
+        .await?;
+
+    let holder = connect_to(dbname).await?;
+    let lock_sql = format!(
+        "BEGIN; LOCK TABLE \"{schema}\".\"{table}\" IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(6); COMMIT;"
+    );
+    let holder_task = tokio::spawn(async move {
+        let _ = holder.batch_execute(&lock_sql).await;
+    });
+
+    // Let the lock be taken before the vacuum starts
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+
+    let vacuumer = connect_to(dbname).await?;
+    let vacuum_sql = format!("VACUUM \"{schema}\".\"{table}\"");
+    let vacuum_task = tokio::spawn(async move {
+        let _ = vacuumer.batch_execute(&vacuum_sql).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    Ok((holder_task, vacuum_task))
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_active_vacuum_detects_manual_vacuum_in_same_database() -> Result<()> {
+    let (_, _, database, _, _) = get_db_config();
+    let client = create_test_connection().await?;
+    let (holder, vacuum) = start_blocked_vacuum(&database, "vac_same_db", "t").await?;
+
+    let detected = pg_reindexer::checks::get_active_vacuum(&client).await;
+
+    holder.await?;
+    vacuum.await?;
+    drop_test_schema(&client, "vac_same_db").await?;
+
+    assert!(detected?, "a manual VACUUM in the reindexed database must be reported");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_active_vacuum_ignores_vacuum_in_another_database() -> Result<()> {
+    let (_, _, database, _, _) = get_db_config();
+    let other = "reindexer_vac_other_db";
+    let client = create_test_connection().await?;
+    client
+        .execute(&format!("DROP DATABASE IF EXISTS \"{other}\" WITH (FORCE)"), &[])
+        .await?;
+    client.execute(&format!("CREATE DATABASE \"{other}\""), &[]).await?;
+
+    let (holder, vacuum) = start_blocked_vacuum(other, "vac_other_db", "t").await?;
+
+    // Checked from a session connected to the database that would be reindexed
+    let reindexed_db = connect_to(&database).await?;
+    let detected = pg_reindexer::checks::get_active_vacuum(&reindexed_db).await;
+
+    holder.await?;
+    vacuum.await?;
+    client
+        .execute(&format!("DROP DATABASE IF EXISTS \"{other}\" WITH (FORCE)"), &[])
+        .await?;
+
+    assert!(!detected?, "a VACUUM running in another database must not block this run");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_active_vacuum_false_when_nothing_vacuums() -> Result<()> {
+    let client = create_test_connection().await?;
+    assert!(!pg_reindexer::checks::get_active_vacuum(&client).await?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Long-transaction blocking rule (spike for the long-transaction check).
 // Which open transactions make REINDEX INDEX CONCURRENTLY wait? Measured on PG16.
 // Timing-based: each holder is kept open for 4 seconds, so margins are generous.
@@ -1272,20 +1482,6 @@ async fn test_long_txn_prepared_on_other_table_does_not_block() -> Result<()> {
     drop_test_schema(&client, "lt_prep2").await?;
     assert!(ok && elapsed < 2.0, "prepared xact on another table must not block (elapsed {elapsed:.2}s)");
     Ok(())
-}
-
-/// Connects to `dbname` on the test server; the connection task runs in the background.
-async fn connect_to(dbname: &str) -> Result<Client> {
-    let (host, port, _database, user, password) = get_db_config();
-    let (client, connection) = tokio_postgres::connect(
-        &format!("host={} port={} dbname={} user={} password={}", host, port, dbname, user, password),
-        NoTls,
-    )
-    .await?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    Ok(client)
 }
 
 #[tokio::test]

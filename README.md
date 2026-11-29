@@ -10,7 +10,7 @@ A high-performance, production-ready PostgreSQL index maintenance tool written i
 
 ## Why pg-reindexer?
 
-- **No extensions, no dependencies** — works with any standard PostgreSQL installation (9.x+); no `pg_repack`, `pgstattuple`, or any other extension required
+- **No extensions, no dependencies** — works with PostgreSQL 12 and newer (see [Requirements](#requirements)); no `pg_repack`, `pgstattuple`, or any other extension required
 - **Zero-dependency binary** — single static binary; no runtime, no package manager, no install scripts
 - **Zero-downtime reindexing** — uses `REINDEX INDEX CONCURRENTLY` by default so production traffic is unaffected
 - **Safe by default** — pre-flight safety checks (active vacuums, inactive replication slots, sync replication) block operations that could cause issues
@@ -57,14 +57,25 @@ It's a particularly good fit if you are:
 
 ```bash
 # Build from source
-git clone <repository-url>
+git clone https://github.com/kylorend3r/pg-reindexer
 cd pg-reindexer
 cargo build --release
-
-# Or download binary
-wget https://github.com/kylorend3r/pg-reindexer/releases/latest/download/pg-reindexer-x86_64-unknown-linux-gnu
-chmod +x pg-reindexer-x86_64-unknown-linux-gnu
 ```
+
+Or download a prebuilt binary from the [Releases page](https://github.com/kylorend3r/pg-reindexer/releases). Each release provides a `pg-reindexer-<platform>-<tag>.tar.gz` archive for:
+
+| Platform | Archive name part |
+|---|---|
+| Linux x86_64 (static, musl) | `linux-musl` |
+| Linux arm64 (static, musl) | `linux-arm64-musl` |
+| macOS x86_64 | `macos-x86_64` |
+| macOS arm64 | `macos-arm64` |
+
+### Requirements
+
+- **PostgreSQL 12+** for the default mode (`REINDEX INDEX CONCURRENTLY`). Use `--concurrently false` for plain `REINDEX`.
+- **PostgreSQL 13+** for full `plan` output (the last-scan column). On 12 and older, `plan` uses a compatible query and reports `last_scan` as null.
+- **PostgreSQL 14+** for `--tablespace` and for `ANALYZE (SKIP_LOCKED)` in `--analyze-tables`. Older versions fall back to plain `ANALYZE`.
 
 ## Usage Examples
 
@@ -225,7 +236,7 @@ Options:
       --lock-timeout-seconds <N>                        Lock timeout in seconds, 0 = no timeout [default: 0]
   -l, --log-file <LOG_FILE>                             Log file path [default: reindexer.log]
       --log-format <FORMAT>                             Log format: 'text' or 'json' [default: text]
-      --reindex-only-bloated <PERCENTAGE>               Only reindex indexes with bloat above this %
+      --reindex-only-bloated <PERCENTAGE>               Only reindex indexes with estimated bloat at or above this % (indicative, not measured)
       --concurrently                                    Use REINDEX CONCURRENTLY (online) [default: true]
       --clean-orphaned-indexes                          Drop orphaned _ccnew indexes before starting
       --sslmode <MODE>                                  SSL mode: disable, require, verify-ca, verify-full [default: disable]
@@ -241,6 +252,22 @@ Options:
   -V, --version                                         Print version
 ```
 
+### Index Types
+
+`--index-type` selects which indexes are considered:
+
+| Value | Selects |
+|---|---|
+| `btree` (default) | B-tree indexes that are neither primary key nor unique indexes |
+| `constraint` | Primary key and unique indexes, whatever their access method |
+| `all` | Every index that is neither a primary key nor a unique index, whatever its access method |
+
+Primary key and unique indexes are never selected by `btree` or `all`. Use `constraint` to reindex them.
+
+### Lock Timeout
+
+`--lock-timeout-seconds` sets the session `lock_timeout`. The default `0` means no timeout: a reindex waits for as long as it takes to get its lock, so on a busy table it can queue behind long-running transactions. Set a positive value to give up after that many seconds instead; the retry logic then applies.
+
 ## Key Features
 
 - **Multi-threading**: 1–32 configurable threads; same-table indexes are never processed concurrently
@@ -248,7 +275,7 @@ Options:
 - **Safety checks**: Detects active vacuums, inactive replication slots, and sync replication before proceeding
 - **Tablespace targeting**: Optional `--tablespace` rebuilds indexes onto a different tablespace via `REINDEX (TABLESPACE ...)`; validated to exist (and requires PG14+) before any work starts
 - **Retry logic**: Automatically retries transient errors (lock timeouts, deadlocks, connection issues) up to 3 times
-- **Bloat detection**: Filter indexes by bloat ratio to target only indexes that need maintenance
+- **Bloat detection**: Filter indexes by bloat ratio to target only indexes that need maintenance. The percentage is an estimate computed from page and tuple counts (`relpages`, `reltuples`), so treat it as indicative, not as a measured index density
 - **Resume**: Tracks state in a `reindexer` schema; interrupted sessions can be resumed with `--resume`
 - **Graceful shutdown**: SIGINT/SIGTERM resets in-progress indexes to pending for seamless resume
 - **Index annotations**: Optional `--comment` stamps each index with a note including when it was last reindexed
