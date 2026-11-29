@@ -1157,8 +1157,11 @@ async fn process_database(
     // Initialize resume manager
     let resume_manager = state::ResumeManager::new(&client, logger_arc.clone());
 
-    // Generate session ID and handle resume logic
-    let session_id = if args.include_partitions {
+    // Generate session ID and handle resume logic. This clears or inserts resume state, so a
+    // dry run skips it entirely.
+    let session_id = if args.dry_run {
+        None
+    } else if args.include_partitions {
         resume_manager
             .initialize_session(
                 args.resume,
@@ -1201,47 +1204,40 @@ async fn process_database(
     };
 
     // Get indexes - when resuming, load from state table; otherwise discover from database
-    let indexes = if args.include_partitions {
-        resume_manager
-            .load_or_discover_indexes(
-                args.resume,
+    let discover = || async {
+        if args.include_partitions {
+            pg_reindexer::index_operations::get_indexes_in_schemas_with_partitions(
+                &client,
                 &schemas,
                 args.table.as_deref(),
-                || async {
-                    pg_reindexer::index_operations::get_indexes_in_schemas_with_partitions(
-                        &client,
-                        &schemas,
-                        args.table.as_deref(),
-                        args.min_size_gb,
-                        args.max_size_gb,
-                        args.index_type,
-                        order_by_size_str,
-                        true,
-                        &logger_arc,
-                    )
-                    .await
-                },
+                args.min_size_gb,
+                args.max_size_gb,
+                args.index_type,
+                order_by_size_str,
+                true,
+                &logger_arc,
             )
+            .await
+        } else {
+            pg_reindexer::index_operations::get_indexes_in_schemas(
+                &client,
+                &schemas,
+                args.table.as_deref(),
+                args.min_size_gb,
+                args.max_size_gb,
+                args.index_type,
+                order_by_size_str,
+            )
+            .await
+        }
+    };
+    let indexes = if args.dry_run {
+        resume_manager
+            .preview_indexes(args.resume, &schemas, args.table.as_deref(), discover)
             .await?
     } else {
         resume_manager
-            .load_or_discover_indexes(
-                args.resume,
-                &schemas,
-                args.table.as_deref(),
-                || async {
-                    pg_reindexer::index_operations::get_indexes_in_schemas(
-                        &client,
-                        &schemas,
-                        args.table.as_deref(),
-                        args.min_size_gb,
-                        args.max_size_gb,
-                        args.index_type,
-                        order_by_size_str,
-                    )
-                    .await
-                },
-            )
+            .load_or_discover_indexes(args.resume, &schemas, args.table.as_deref(), discover)
             .await?
     };
 
@@ -1389,7 +1385,18 @@ async fn process_database(
     }
 
     if args.dry_run {
-        logger_arc.log_dry_run(&indexes, args.concurrently, args.tablespace.as_deref(), args.comment);
+        // Preview exactly what a real run would process: same exclusion and _ccnew filter,
+        // without writing the "excluded" rows to the logbook
+        let preview = pg_reindexer::index_operations::filter_indexes(indexes, &excluded_indexes, &logger_arc);
+        let preview = match args.reindex_only_bloated {
+            Some(threshold) => {
+                pg_reindexer::index_operations::preview_bloat_filter(&client, preview, threshold, &logger_arc)
+                    .await
+                    .context("Failed to apply the bloat filter for the dry run")?
+            }
+            None => preview,
+        };
+        logger_arc.log_dry_run(&preview, args.concurrently, args.tablespace.as_deref(), args.comment);
         dry_run_long_transaction_report(&client, &args, &logger_arc).await;
         return Ok(());
     }

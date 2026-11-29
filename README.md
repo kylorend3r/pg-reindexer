@@ -291,6 +291,8 @@ The log names each offender by process id, user, application, client address, st
 - It can read **too low** for indexes with many duplicate values (B-tree deduplication, PostgreSQL 13+) and for mostly-NULL columns, so such an index may be skipped although a rebuild would shrink it.
 - It is **unknown** for non-B-tree indexes, one-page indexes, indexes on `name` columns, never-analyzed tables, and tables whose statistics the role cannot read (it needs `SELECT` on the table). Expression indexes need an `ANALYZE` after they are created. With `--reindex-only-bloated`, an index with unknown bloat is skipped with a warning. `plan` reports `null` (empty in CSV) and ranks it as 0.
 
+`--dry-run` applies the same filter: it lists only the indexes that qualify, says why each other index would be skipped, and writes nothing to the logbook. The preview reflects statistics at that moment, so a later run can differ.
+
 For exact figures use `pgstatindex` from the `pgstattuple` extension.
 
 ### Lock Timeout

@@ -29,11 +29,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run CLI Validation Tests
-        run: cargo test --test cli_validation -- --nocapture --skip test_thread_count_too_high
-
-      - name: Run Logging and Dry-Run Tests
-        run: cargo test --test logging_and_dry_run -- --ignored --nocapture
+      # Library, binary and every integration test target. Tests that need a database
+      # are marked #[ignore] and run in the integration_tests job.
+      - name: Run tests that need no database
+        run: cargo test
 
       - name: Build debug binary
         run: cargo build
@@ -84,11 +83,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-integration-
 
+      # The long-transaction tests use PREPARE TRANSACTION, which is disabled by default.
+      # A service container takes no server arguments, so set it and restart.
+      - name: Enable prepared transactions
+        run: |
+          container=${{ job.services.postgres.id }}
+          docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_prepared_transactions = 10"
+          docker restart "$container"
+          for _ in $(seq 60); do
+            docker exec "$container" pg_isready -h 127.0.0.1 -U postgres && break
+            sleep 1
+          done
+          test "$(docker exec "$container" psql -U postgres -tAc 'SHOW max_prepared_transactions')" = "10"
+
+      # Database tests share one server and some wait on other sessions' snapshots,
+      # so they run one at a time.
       - name: Run DB Validation Tests
-        run: cargo test --test db_validation -- --nocapture
+        run: cargo test --test db_validation -- --ignored --test-threads=1
+
+      - name: Run Chaos Tests
+        run: cargo test --test chaos_tests -- --ignored --test-threads=1
+
+      - name: Run Logging and Dry-Run Database Tests
+        run: cargo test --test logging_and_dry_run -- --ignored --test-threads=1
 
       - name: Run Signal Handling Tests
         run: cargo test --test signal_handling -- --nocapture
-
-      - name: Run Chaos Tests
-        run: cargo test --test chaos_tests -- --nocapture
