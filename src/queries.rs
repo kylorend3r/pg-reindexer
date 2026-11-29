@@ -1,10 +1,14 @@
 use crate::types::IndexFilterType;
 
 // SQL queries used throughout the application
+/// Manual VACUUM statements running in the current database. Only this database counts: a vacuum
+/// in another database does not lock objects reindexed here. Autovacuum workers report their query
+/// as `autovacuum: VACUUM ...`, so they do not match and are ignored on purpose.
 pub const GET_ACTIVE_VACUUM: &str = r#"
-    SELECT * FROM pg_stat_activity 
-    WHERE state = 'active' 
-    AND lower(query) LIKE 'vacuum%' 
+    SELECT * FROM pg_stat_activity
+    WHERE state = 'active'
+    AND datname = current_database()
+    AND lower(query) LIKE 'vacuum%'
     AND pid != pg_backend_pid();
 "#;
 
