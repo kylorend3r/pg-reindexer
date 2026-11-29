@@ -405,6 +405,16 @@ fn resolve_env_interpolation(value: Option<String>) -> Option<String> {
     })
 }
 
+/// Warning messages for keys in the TOML file at `path` that are not in `known`
+fn unknown_key_warnings(path: &str, known: &[&str]) -> Result<Vec<String>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read configuration file: {}", path))?;
+    Ok(pg_reindexer::config::find_unknown_config_keys(&content, known)
+        .iter()
+        .map(|unknown| pg_reindexer::config::unknown_key_warning(path, unknown))
+        .collect())
+}
+
 /// Load configuration from a TOML file
 fn load_config_file(path: &str) -> Result<Config> {
     let file_path = Path::new(path);
@@ -715,10 +725,13 @@ async fn main() -> Result<()> {
         return pg_reindexer::plan::run_plan(plan_args).await;
     }
 
-    // Load and merge configuration file if provided
+    // Load and merge configuration file if provided. Unknown keys are only warned about;
+    // the warnings are logged once the logger exists (below).
+    let mut config_warnings: Vec<String> = Vec::new();
     if let Some(config_path) = &args.config {
         let config = load_config_file(config_path)
             .context("Failed to load configuration file")?;
+        config_warnings = unknown_key_warnings(config_path, pg_reindexer::config::CONFIG_FILE_KEYS)?;
         args = merge_config(config, args);
     }
 
@@ -795,6 +808,14 @@ async fn main() -> Result<()> {
     // Initialize logger with silence mode and log format
     let logger = logging::Logger::new(args.log_file.clone(), args.silence_mode, args.log_format);
     let logger_arc = Arc::new(logger);
+
+    for warning in &config_warnings {
+        logger_arc.log(logging::LogLevel::Warning, warning);
+        if args.silence_mode {
+            // The logger prints nothing to the terminal in silence mode, so show the warning on stderr
+            eprintln!("Warning: {}", warning);
+        }
+    }
 
     // Print startup message (always visible, even in silence mode)
     if args.silence_mode {
@@ -1801,6 +1822,19 @@ mod config_file_tests {
         let looks_like_key = name.starts_with(|c: char| c.is_ascii_lowercase())
             && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         looks_like_key.then(|| (name.to_string(), body.to_string()))
+    }
+
+    #[test]
+    fn config_file_keys_match_config_struct() {
+        let from_struct = known_config_keys();
+        let from_list: BTreeSet<String> = pg_reindexer::config::CONFIG_FILE_KEYS
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(
+            from_list, from_struct,
+            "CONFIG_FILE_KEYS (src/config.rs) must list exactly the keys of Config (src/main.rs)"
+        );
     }
 
     const EXAMPLE: &str = include_str!("../config.example.toml");
