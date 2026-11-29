@@ -197,38 +197,32 @@ fn parse_sort_criteria(sort_by: &str) -> Result<Vec<SortBy>> {
         .collect()
 }
 
+/// First server version whose pg_stat_user_indexes has last_idx_scan
+const PG_VERSION_WITH_LAST_IDX_SCAN: i32 = 160000;
+
 async fn query_plan_indexes(
     client: &tokio_postgres::Client,
     schemas: &[String],
 ) -> Result<Vec<PlanIndexInfo>> {
-    let mut use_compat = false;
     let mut all_rows: Vec<PlanIndexInfo> = Vec::new();
 
-    for schema in schemas {
-        let query = if use_compat {
-            GET_PLAN_INDEXES_COMPAT
-        } else {
-            GET_PLAN_INDEXES
-        };
+    // pg_stat_user_indexes.last_idx_scan exists from PostgreSQL 16
+    let version_num: i32 = client
+        .query_one(crate::queries::GET_PG_VERSION_NUM, &[])
+        .await
+        .context("Failed to read the PostgreSQL server version")?
+        .get(0);
+    let query = if version_num >= PG_VERSION_WITH_LAST_IDX_SCAN {
+        GET_PLAN_INDEXES
+    } else {
+        GET_PLAN_INDEXES_COMPAT
+    };
 
-        let result = client.query(query, &[schema]).await;
-        let rows = match result {
-            Ok(r) => r,
-            Err(ref e) if e.to_string().contains("last_idx_scan") => {
-                use_compat = true;
-                client
-                    .query(GET_PLAN_INDEXES_COMPAT, &[schema])
-                    .await
-                    .with_context(|| {
-                        format!("Failed to query index plan data for schema '{}'", schema)
-                    })?
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(e)).with_context(|| {
-                    format!("Failed to query index plan data for schema '{}'", schema)
-                })
-            }
-        };
+    for schema in schemas {
+        let rows = client
+            .query(query, &[schema])
+            .await
+            .with_context(|| format!("Failed to query index plan data for schema '{}'", schema))?;
 
         for row in rows {
             all_rows.push(PlanIndexInfo {
@@ -252,7 +246,8 @@ async fn query_plan_indexes(
 
 fn metric(row: &PlanIndexInfo, criterion: SortBy, now_secs: i64) -> f64 {
     match criterion {
-        SortBy::Bloat => row.estimated_bloat_percent,
+        // Unknown bloat is not evidence of bloat, so it ranks with 0
+        SortBy::Bloat => row.estimated_bloat_percent.unwrap_or(0.0),
         SortBy::Size => row.size_bytes as f64,
         // Fewer scans = higher priority; negate so normalization puts it at the top
         SortBy::ScanFrequency => -(row.scan_count as f64),
@@ -339,9 +334,13 @@ fn output_csv(ranked: &[PlanIndexInfo], dest: &mut dyn Write) -> Result<()> {
     )?;
     for row in ranked {
         let last_scan = row.last_scan.as_deref().map(csv_quote).unwrap_or_default();
+        let bloat = row
+            .estimated_bloat_percent
+            .map(|b| format!("{:.2}", b))
+            .unwrap_or_default();
         writeln!(
             dest,
-            "{},{},{},{},{},{},{},{},{},{:.2}",
+            "{},{},{},{},{},{},{},{},{},{}",
             row.rank,
             csv_quote(&row.schema_name),
             csv_quote(&row.table_name),
@@ -351,7 +350,7 @@ fn output_csv(ranked: &[PlanIndexInfo], dest: &mut dyn Write) -> Result<()> {
             csv_quote(&row.size_pretty),
             row.scan_count,
             last_scan,
-            row.estimated_bloat_percent,
+            bloat,
         )?;
     }
     Ok(())

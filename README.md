@@ -74,7 +74,7 @@ Or download a prebuilt binary from the [Releases page](https://github.com/kylore
 ### Requirements
 
 - **PostgreSQL 12+** for the default mode (`REINDEX INDEX CONCURRENTLY`). Use `--concurrently false` for plain `REINDEX`.
-- **PostgreSQL 13+** for full `plan` output (the last-scan column). On 12 and older, `plan` uses a compatible query and reports `last_scan` as null.
+- **PostgreSQL 16+** for full `plan` output (the last-scan column). On 15 and older, `plan` uses a compatible query and reports `last_scan` as null, so the `age` criterion cannot tell indexes apart.
 - **PostgreSQL 14+** for `--tablespace` and for `ANALYZE (SKIP_LOCKED)` in `--analyze-tables`. Older versions fall back to plain `ANALYZE`.
 
 ## Usage Examples
@@ -282,6 +282,17 @@ The log names each offender by process id, user, application, client address, st
 
 `--dry-run` runs the check and reports what a real run would do.
 
+### Bloat Estimate
+
+`--reindex-only-bloated` and `plan` (`estimated_bloat_percent`) use the same estimate. It compares the pages a B-tree index has with the pages its live entries would need at its fillfactor, using `reltuples` and the column widths in `pg_stats`. No extension is needed. It is an estimate, not a measurement:
+
+- It is only as fresh as the statistics. Run `ANALYZE` after large changes.
+- A healthy index can read above zero (about 13% was seen for a three-column index), so very low thresholds can select healthy indexes.
+- It can read **too low** for indexes with many duplicate values (B-tree deduplication, PostgreSQL 13+) and for mostly-NULL columns, so such an index may be skipped although a rebuild would shrink it.
+- It is **unknown** for non-B-tree indexes, one-page indexes, indexes on `name` columns, never-analyzed tables, and tables whose statistics the role cannot read (it needs `SELECT` on the table). Expression indexes need an `ANALYZE` after they are created. With `--reindex-only-bloated`, an index with unknown bloat is skipped with a warning. `plan` reports `null` (empty in CSV) and ranks it as 0.
+
+For exact figures use `pgstatindex` from the `pgstattuple` extension.
+
 ### Lock Timeout
 
 `--lock-timeout-seconds` sets the session `lock_timeout`. The default `0` means no timeout: a reindex waits for as long as it takes to get its lock, so on a busy table it can queue behind long-running transactions. Set a positive value to give up after that many seconds instead; the retry logic then applies.
@@ -293,7 +304,7 @@ The log names each offender by process id, user, application, client address, st
 - **Safety checks**: Detects active vacuums, inactive replication slots, and sync replication before proceeding
 - **Tablespace targeting**: Optional `--tablespace` rebuilds indexes onto a different tablespace via `REINDEX (TABLESPACE ...)`; validated to exist (and requires PG14+) before any work starts
 - **Retry logic**: Automatically retries transient errors (lock timeouts, deadlocks, connection issues) up to 3 times
-- **Bloat detection**: Filter indexes by bloat ratio to target only indexes that need maintenance. The percentage is an estimate computed from page and tuple counts (`relpages`, `reltuples`), so treat it as indicative, not as a measured index density
+- **Bloat detection**: Filter indexes by bloat ratio to target only indexes that need maintenance. The percentage is an estimate from catalog statistics; see [Bloat Estimate](#bloat-estimate)
 - **Resume**: Tracks state in a `reindexer` schema; interrupted sessions can be resumed with `--resume`
 - **Graceful shutdown**: SIGINT/SIGTERM resets in-progress indexes to pending for seamless resume
 - **Index annotations**: Optional `--comment` stamps each index with a note including when it was last reindexed
@@ -351,7 +362,7 @@ CREATE INDEX idx_reindex_state_session_id ON reindexer.reindex_state (session_id
 | `validation_failed` | Reindexing completed but validation failed |
 | `failed` | Failed after all retry attempts |
 | `skipped` | Skipped due to active vacuum, replication slot, or sync replication |
-| `below_bloat_threshold` | Bloat ratio below specified threshold |
+| `below_bloat_threshold` | Estimated bloat below the threshold, or bloat could not be estimated (the log says which) |
 | `invalid_index` | Index was found to be invalid |
 | `excluded` | Excluded via `--exclude-indexes` |
 

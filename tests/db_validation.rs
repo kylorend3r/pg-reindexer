@@ -1125,39 +1125,35 @@ async fn test_validate_tablespace_missing_errors() -> Result<()> {
 // with the same name, and the schemas are not on search_path.
 // ---------------------------------------------------------------------------
 
-/// The bloat figure the query should produce for `schema.index`, computed from that index's own OIDs.
-async fn expected_bloat_ratio(client: &Client, schema: &str, index: &str) -> Result<f64> {
-    let row = client
-        .query_one(
-            "SELECT round(
-                 ((i.relpages::numeric / NULLIF(t.relpages, 0)) * 100)
-                 - ((pg_relation_size(i.oid)::numeric / NULLIF(pg_relation_size(t.oid), 0)) * 100)
-             , 2)::float8
-             FROM pg_index x
-             JOIN pg_class i ON i.oid = x.indexrelid
-             JOIN pg_class t ON t.oid = x.indrelid
-             JOIN pg_namespace n ON n.oid = i.relnamespace
-             WHERE n.nspname = $1 AND i.relname = $2",
-            &[&schema, &index],
-        )
-        .await?;
-    Ok(row.get::<_, Option<f64>>(0).unwrap_or(0.0))
-}
-
-/// Creates `schema.table` with an index named `index` holding `rows` rows, then deletes half of them
-/// so the index has something to measure.
-async fn create_bloated_index(client: &Client, schema: &str, index: &str, rows: i32) -> Result<()> {
+/// Creates `schema.t` with an analyzed index named `index` over `rows` rows. With `bloat`, 90% of
+/// the rows are then deleted, so a rebuild would shrink the index by about 90%.
+async fn create_index_for_bloat(
+    client: &Client,
+    schema: &str,
+    index: &str,
+    rows: i32,
+    bloat: bool,
+) -> Result<()> {
     client
         .batch_execute(&format!(
             "CREATE SCHEMA \"{schema}\";
              CREATE TABLE \"{schema}\".t (id int, v text);
-             CREATE INDEX \"{index}\" ON \"{schema}\".t (id);
              INSERT INTO \"{schema}\".t SELECT g, md5(g::text) FROM generate_series(1, {rows}) g;
-             DELETE FROM \"{schema}\".t WHERE id % 2 = 0;
-             ANALYZE \"{schema}\".t;"
+             CREATE INDEX \"{index}\" ON \"{schema}\".t (id);"
         ))
         .await?;
+    if bloat {
+        client
+            .batch_execute(&format!("DELETE FROM \"{schema}\".t WHERE id % 10 <> 0"))
+            .await?;
+    }
+    // VACUUM cannot share a multi-statement batch
+    client.batch_execute(&format!("VACUUM ANALYZE \"{schema}\".t")).await?;
     Ok(())
+}
+
+async fn bloat_of(client: &Client, schema: &str, index: &str) -> Result<Option<f64>> {
+    pg_reindexer::index_operations::get_index_bloat_ratio(client, schema, index).await
 }
 
 #[tokio::test]
@@ -1168,52 +1164,152 @@ async fn test_bloat_ratio_reads_the_named_schemas_index() -> Result<()> {
     for s in [a, b] {
         drop_test_schema(&client, s).await?;
     }
-    create_bloated_index(&client, a, idx, 200_000).await?;
-    create_bloated_index(&client, b, idx, 1_000).await?;
+    create_index_for_bloat(&client, a, idx, 100_000, true).await?;
+    create_index_for_bloat(&client, b, idx, 100_000, false).await?;
 
-    let ratio_a = pg_reindexer::index_operations::get_index_bloat_ratio(&client, a, idx).await?;
-    let ratio_b = pg_reindexer::index_operations::get_index_bloat_ratio(&client, b, idx).await?;
-    let expected_a = expected_bloat_ratio(&client, a, idx).await?;
-    let expected_b = expected_bloat_ratio(&client, b, idx).await?;
-
+    let bloated = bloat_of(&client, a, idx).await?;
+    let healthy = bloat_of(&client, b, idx).await?;
     for s in [a, b] {
         drop_test_schema(&client, s).await?;
     }
 
-    assert!((ratio_a - expected_a).abs() < 0.005, "schema {a}: got {ratio_a}, expected {expected_a}");
-    assert!((ratio_b - expected_b).abs() < 0.005, "schema {b}: got {ratio_b}, expected {expected_b}");
+    assert!(bloated.is_some_and(|r| r > 80.0), "90% of rows deleted should read as bloated: {bloated:?}");
+    assert!(healthy.is_some_and(|r| r < 10.0), "a fresh index should read as healthy: {healthy:?}");
     Ok(())
 }
 
 #[tokio::test]
 #[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
-async fn test_bloat_ratio_quoted_and_dotted_names() -> Result<()> {
+async fn test_bloat_estimate_matches_what_a_rebuild_reclaims() -> Result<()> {
+    let client = create_test_connection().await?;
+    let (schema, idx) = ("bloat_accuracy", "idx_accuracy");
+    drop_test_schema(&client, schema).await?;
+    create_index_for_bloat(&client, schema, idx, 200_000, true).await?;
+    let size_sql = format!("SELECT pg_relation_size('{schema}.{idx}'::regclass)");
+
+    let estimate = bloat_of(&client, schema, idx).await?;
+    let before: i64 = client.query_one(&size_sql, &[]).await?.get(0);
+    client.batch_execute(&format!("REINDEX INDEX {schema}.{idx}")).await?;
+    let after: i64 = client.query_one(&size_sql, &[]).await?.get(0);
+    let rebuilt = bloat_of(&client, schema, idx).await?;
+    drop_test_schema(&client, schema).await?;
+
+    let reclaimed = 100.0 * (before - after) as f64 / before as f64;
+    assert!(
+        estimate.is_some_and(|e| (e - reclaimed).abs() < 5.0),
+        "estimate {estimate:?} should be close to the {reclaimed:.1}% a rebuild reclaimed"
+    );
+    assert!(rebuilt.is_some_and(|r| r < 10.0), "after the rebuild: {rebuilt:?}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_ratio_quoted_dotted_and_expression_indexes() -> Result<()> {
     let client = create_test_connection().await?;
     let (schema, idx) = ("Bloat.Mixed Case", "Idx.Mixed Case");
     drop_test_schema(&client, schema).await?;
-    create_bloated_index(&client, schema, idx, 50_000).await?;
-
-    let got = pg_reindexer::index_operations::get_index_bloat_ratio(&client, schema, idx).await;
-    let expected = expected_bloat_ratio(&client, schema, idx).await;
-
+    create_index_for_bloat(&client, schema, idx, 50_000, true).await?;
+    client
+        .batch_execute(&format!("CREATE INDEX expr_idx ON \"{schema}\".t (upper(v))"))
+        .await?;
+    // Expression statistics exist only after an ANALYZE that follows the CREATE INDEX
+    let before_analyze = bloat_of(&client, schema, "expr_idx").await?;
+    client.batch_execute(&format!("ANALYZE \"{schema}\".t")).await?;
+    let quoted = bloat_of(&client, schema, idx).await?;
+    let expression = bloat_of(&client, schema, "expr_idx").await?;
     drop_test_schema(&client, schema).await?;
 
-    let (got, expected) = (got?, expected?);
-    assert!((got - expected).abs() < 0.005, "got {got}, expected {expected}");
+    assert!(quoted.is_some_and(|r| r > 80.0), "{quoted:?}");
+    assert_eq!(before_analyze, None, "no expression statistics yet, so unknown");
+    assert!(expression.is_some_and(|r| r < 10.0), "freshly built expression index: {expression:?}");
     Ok(())
 }
 
 #[tokio::test]
 #[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
-async fn test_bloat_ratio_missing_index_is_zero() -> Result<()> {
+async fn test_bloat_ratio_is_unknown_when_it_cannot_be_estimated() -> Result<()> {
     let client = create_test_connection().await?;
-    let ratio = pg_reindexer::index_operations::get_index_bloat_ratio(
-        &client,
-        "public",
-        "no_such_index_for_bloat_test",
-    )
-    .await?;
-    assert_eq!(ratio, 0.0);
+    let schema = "bloat_unknown";
+    drop_test_schema(&client, schema).await?;
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.never_analyzed (id int) WITH (autovacuum_enabled = false);
+             INSERT INTO {schema}.never_analyzed SELECT generate_series(1, 20000);
+             CREATE INDEX no_stats_idx ON {schema}.never_analyzed (id);
+             CREATE INDEX hash_idx ON {schema}.never_analyzed USING hash (id);"
+        ))
+        .await?;
+    let no_stats = bloat_of(&client, schema, "no_stats_idx").await?;
+    let hash = bloat_of(&client, schema, "hash_idx").await?;
+    drop_test_schema(&client, schema).await?;
+    let missing = bloat_of(&client, "public", "no_such_index_for_bloat_test").await?;
+
+    assert_eq!((no_stats, hash, missing), (None, None, None));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_bloat_threshold_reindexes_only_the_bloated_index() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "bloat_e2e";
+    drop_test_schema(&client, schema).await?;
+    create_index_for_bloat(&client, schema, "idx_t", 100_000, true).await?;
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {schema}.healthy (id int);
+             INSERT INTO {schema}.healthy SELECT generate_series(1, 100000);
+             CREATE INDEX idx_healthy ON {schema}.healthy (id);
+             ANALYZE {schema}.healthy;"
+        ))
+        .await?;
+    let bloated_before = index_oid(&client, schema, "t").await?;
+    let healthy_before = index_oid(&client, schema, "healthy").await?;
+
+    let run = run_reindexer(schema, &["--reindex-only-bloated", "30"]).await?;
+
+    let bloated_after = index_oid(&client, schema, "t").await?;
+    let healthy_after = index_oid(&client, schema, "healthy").await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(run.code, Some(0), "log:\n{}", run.log);
+    assert_ne!(bloated_before, bloated_after, "bloated index must be rebuilt; log:\n{}", run.log);
+    assert_eq!(healthy_before, healthy_after, "healthy index must be left alone; log:\n{}", run.log);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_reports_estimated_bloat() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "bloat_plan";
+    drop_test_schema(&client, schema).await?;
+    create_index_for_bloat(&client, schema, "idx_t", 100_000, true).await?;
+    client
+        .batch_execute(&format!("CREATE INDEX hash_idx ON {schema}.t USING hash (id)"))
+        .await?;
+
+    let (host, port, database, user, password) = get_db_config();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pg-reindexer"))
+        .args(["plan", "--host", &host, "--port", &port.to_string(), "--database", &database])
+        .args(["--username", &user, "--schema", schema])
+        .env("PG_PASSWORD", &password)
+        .output()?;
+    drop_test_schema(&client, schema).await?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let plan: serde_json::Value = serde_json::from_str(&stdout[stdout.find('[').unwrap_or(0)..])?;
+    let entry = |name: &str| {
+        plan.as_array()
+            .and_then(|a| a.iter().find(|e| e["index_name"] == name))
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert!(entry("idx_t")["estimated_bloat_percent"].as_f64().is_some_and(|b| b > 80.0), "{stdout}");
+    assert!(entry("hash_idx")["estimated_bloat_percent"].is_null(), "{stdout}");
+    assert_eq!(entry("idx_t")["rank"], 1, "the bloated index ranks first; {stdout}");
     Ok(())
 }
 
