@@ -506,27 +506,20 @@ pub async fn validate_index_integrity(
     }
 }
 
-/// Bloat percentage of the index `schema_name.index_name`. Returns 0.0 when the index has no
-/// measurable size (no pages) or does not exist.
+/// Estimated bloat percentage of the index `schema_name.index_name`.
+/// `None` means it cannot be estimated (see `GET_INDEX_BLOAT_RATIO`) or the index does not exist.
 pub async fn get_index_bloat_ratio(
     client: &tokio_postgres::Client,
     schema_name: &str,
     index_name: &str,
-) -> Result<f64> {
+) -> Result<Option<f64>> {
     let rows = client
         .query(crate::queries::GET_INDEX_BLOAT_RATIO, &[&schema_name, &index_name])
         .await
         .context("Failed to query index bloat ratio")?;
 
     // The query matches at most one index, so the first row is the one we asked for
-    if let Some(row) = rows.first() {
-        // NULL when the table has no size to divide by; treat as no measurable bloat
-        let bloat_percentage: Option<String> = row.get(0);
-        Ok(bloat_percentage.and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0))
-    } else {
-        // If no rows returned, assume no bloat
-        Ok(0.0)
-    }
+    Ok(rows.first().and_then(|row| row.get::<_, Option<f64>>(0)))
 }
 
 /// Check if an error is retryable based on error message patterns
@@ -1075,14 +1068,29 @@ pub async fn reindex_index_with_memory_table(
     if let Some(threshold) = bloat_threshold {
         let bloat_ratio =
             get_index_bloat_ratio(&client, &index_info.schema_name, &index_info.index_name).await?;
-        if bloat_ratio < threshold as f64 {
-            logger.log(
+        // An index whose bloat is unknown is not known to be bloated, so it is skipped too,
+        // with a warning that says so instead of reporting a percentage.
+        let skip_reason = match bloat_ratio {
+            Some(ratio) if ratio >= threshold as f64 => None,
+            Some(ratio) => Some((
                 logging::LogLevel::Info,
-                &format!(
-                    "Index bloat ratio ({}%) is below threshold ({}%), skipping reindexing {}.{}",
-                    bloat_ratio, threshold, index_info.schema_name, index_info.index_name
+                format!(
+                    "Estimated index bloat ({}%) is below threshold ({}%), skipping reindexing {}.{}",
+                    ratio, threshold, index_info.schema_name, index_info.index_name
                 ),
-            );
+            )),
+            None => Some((
+                logging::LogLevel::Warning,
+                format!(
+                    "Cannot estimate bloat, skipping reindexing {}.{} (the estimate needs a B-tree index \
+                     larger than one page, no 'name' columns, and column statistics this role can read: \
+                     run ANALYZE on the table, or run without --reindex-only-bloated)",
+                    index_info.schema_name, index_info.index_name
+                ),
+            )),
+        };
+        if let Some((level, message)) = skip_reason {
+            logger.log(level, &message);
             // Save skipped record to logbook
             let index_data = crate::save::IndexData {
                 schema_name: index_info.schema_name.clone(),

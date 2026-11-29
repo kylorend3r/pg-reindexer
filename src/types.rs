@@ -439,7 +439,8 @@ pub struct PlanIndexInfo {
     pub scan_count: i64,
     /// ISO-8601 timestamp of the last index scan, or null when never scanned
     pub last_scan: Option<String>,
-    pub estimated_bloat_percent: f64,
+    /// Null when bloat cannot be estimated (for example a non-B-tree index or no statistics)
+    pub estimated_bloat_percent: Option<f64>,
     /// Epoch seconds used internally for Age ranking; excluded from serialized output
     #[serde(skip)]
     pub last_idx_scan_epoch_secs: Option<i64>,

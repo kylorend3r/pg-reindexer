@@ -248,7 +248,8 @@ async fn query_plan_indexes(
 
 fn metric(row: &PlanIndexInfo, criterion: SortBy, now_secs: i64) -> f64 {
     match criterion {
-        SortBy::Bloat => row.estimated_bloat_percent,
+        // Unknown bloat is not evidence of bloat, so it ranks with 0
+        SortBy::Bloat => row.estimated_bloat_percent.unwrap_or(0.0),
         SortBy::Size => row.size_bytes as f64,
         // Fewer scans = higher priority; negate so normalization puts it at the top
         SortBy::ScanFrequency => -(row.scan_count as f64),
@@ -335,9 +336,13 @@ fn output_csv(ranked: &[PlanIndexInfo], dest: &mut dyn Write) -> Result<()> {
     )?;
     for row in ranked {
         let last_scan = row.last_scan.as_deref().map(csv_quote).unwrap_or_default();
+        let bloat = row
+            .estimated_bloat_percent
+            .map(|b| format!("{:.2}", b))
+            .unwrap_or_default();
         writeln!(
             dest,
-            "{},{},{},{},{},{},{},{},{},{:.2}",
+            "{},{},{},{},{},{},{},{},{},{}",
             row.rank,
             csv_quote(&row.schema_name),
             csv_quote(&row.table_name),
@@ -347,7 +352,7 @@ fn output_csv(ranked: &[PlanIndexInfo], dest: &mut dyn Write) -> Result<()> {
             csv_quote(&row.size_pretty),
             row.scan_count,
             last_scan,
-            row.estimated_bloat_percent,
+            bloat,
         )?;
     }
     Ok(())

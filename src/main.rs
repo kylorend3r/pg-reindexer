@@ -241,7 +241,7 @@ struct Args {
     #[arg(
         long,
         value_name = "PERCENTAGE",
-        help = "Reindex only indexes whose estimated bloat is at or above this percentage (0-100). The estimate is derived from page and tuple counts; it is indicative, not a measured index density. If not specified, all indexes will be reindexed."
+        help = "Reindex only indexes whose estimated bloat is at or above this percentage (0-100). The estimate (B-tree only, from catalog statistics) is indicative, not measured. Indexes whose bloat cannot be estimated are skipped with a warning. If not specified, all indexes will be reindexed."
     )]
     reindex_only_bloated: Option<u8>,
 

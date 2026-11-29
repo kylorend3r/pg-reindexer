@@ -208,26 +208,77 @@ pub const SET_APPLICATION_NAME: &str = "SET application_name TO 'reindexer'";
 pub const GET_MAX_PARALLEL_WORKERS: &str = "SHOW max_parallel_workers";
 
 // Get bloat ratio for a specific index
-/// Bloat percentage of one index, identified by schema ($1) and index name ($2).
+/// Estimated bloat percentage of the B-tree index `i`, as a SQL expression (NULL when unknown).
+///
+/// Compares the pages the index has (`relpages`) with the pages its live entries would need at
+/// the index's fillfactor, derived from `reltuples` and the column widths in `pg_stats`. No
+/// extension is needed. It is an estimate: deduplicated indexes (PostgreSQL 13+) can be smaller
+/// than predicted, which reads as 0.
+///
+/// NULL means "cannot be estimated": not a B-tree, at most one page, never analyzed, a column
+/// without statistics (or statistics this role may not read), or a column of type `name`.
+///
+/// The surrounding query must alias pg_index as `x`, the index's pg_class row as `i`, the
+/// table's as `t`, and the table's pg_namespace row as `n`.
+macro_rules! btree_bloat_estimate_sql {
+    () => {
+        r#"(
+        SELECT CASE
+            WHEN i.relam = (SELECT oid FROM pg_am WHERE amname = 'btree')
+             AND i.relpages > 1
+             AND i.reltuples >= 0
+             AND count(*) = count(s.avg_width)
+             AND NOT bool_or(a.atttypid = 'pg_catalog.name'::regtype)
+            THEN GREATEST(0, 100 * (i.relpages - (
+                    -- one metapage plus the leaf pages the entries need
+                    1 + ceil(i.reltuples::float8 / floor(
+                        -- usable bytes per page: block minus page header (24) and B-tree opaque data (16)
+                        (current_setting('block_size')::int - 40)
+                        * COALESCE((SELECT split_part(o, '=', 2)::int
+                                    FROM unnest(i.reloptions) o
+                                    WHERE o LIKE 'fillfactor=%'), 90) / 100.0
+                        -- bytes per entry: line pointer (4), tuple header (8, or 16 with a null bitmap)
+                        -- and the column data aligned to 8 bytes
+                        / (4
+                           + CASE WHEN max(s.null_frac) > 0 THEN 16 ELSE 8 END
+                           + 8 * ceil(sum((1 - s.null_frac) * s.avg_width) / 8.0))
+                    ))
+                 )) / i.relpages)
+        END
+        FROM pg_attribute a
+        LEFT JOIN pg_stats s
+               ON s.schemaname = n.nspname
+              -- plain columns use the table's statistics, expression columns the index's own
+              AND s.tablename = CASE WHEN x.indkey[a.attnum - 1] = 0 THEN i.relname ELSE t.relname END
+              AND s.attname = CASE WHEN x.indkey[a.attnum - 1] = 0 THEN a.attname
+                                   ELSE (SELECT ta.attname FROM pg_attribute ta
+                                         WHERE ta.attrelid = x.indrelid
+                                           AND ta.attnum = x.indkey[a.attnum - 1])
+                              END
+              AND s.inherited = false
+        WHERE a.attrelid = i.oid AND a.attnum > 0
+    )"#
+    };
+}
+
+/// Estimated bloat percentage of one index, identified by schema ($1) and index name ($2).
 ///
 /// Joins pg_index, pg_class and pg_namespace by OID, so the result always describes the named
 /// index and its own table, even when other schemas hold objects with the same names and
-/// regardless of search_path. Returns at most one row, or none if the index does not exist.
-pub const GET_INDEX_BLOAT_RATIO: &str = r#"
-    SELECT
-        ROUND(
-            ((i.relpages::numeric / NULLIF(t.relpages, 0)) * 100)
-            - ((pg_relation_size(i.oid)::numeric / NULLIF(pg_relation_size(t.oid), 0)) * 100)
-        , 2)::text AS bloat_percentage
+/// regardless of search_path. Returns no row if the index does not exist, and a NULL value if
+/// its bloat cannot be estimated.
+pub const GET_INDEX_BLOAT_RATIO: &str = concat!(
+    "SELECT round((",
+    btree_bloat_estimate_sql!(),
+    r#")::numeric, 2)::float8 AS bloat_percentage
     FROM pg_index x
     JOIN pg_class i     ON i.oid = x.indexrelid
     JOIN pg_class t     ON t.oid = x.indrelid
     JOIN pg_namespace n ON n.oid = i.relnamespace
     WHERE n.nspname = $1
       AND i.relname = $2
-      AND t.relpages > 0
-      AND i.relpages > 0
-"#;
+"#
+);
 
 // Get the current temp_file_limit setting
 pub const GET_TEMP_FILE_LIMIT: &str =
@@ -353,7 +404,8 @@ pub const GET_PARTITIONED_TABLES_IN_SCHEMA: &str = r#"
 /// Bulk index metadata query for the plan subcommand (PostgreSQL 13+)
 /// Returns per-schema index data including size, scan stats, bloat estimate, and last-scan age.
 /// Parameter: $1 = schema name
-pub const GET_PLAN_INDEXES: &str = r#"
+pub const GET_PLAN_INDEXES: &str = concat!(
+    r#"
     SELECT
         n.nspname                                                            AS schema_name,
         t.relname                                                            AS table_name,
@@ -365,17 +417,9 @@ pub const GET_PLAN_INDEXES: &str = r#"
         TO_CHAR(s.last_idx_scan AT TIME ZONE 'UTC',
             'YYYY-MM-DD"T"HH24:MI:SS"Z"')                                   AS last_scan,
         EXTRACT(EPOCH FROM s.last_idx_scan)::bigint                          AS last_idx_scan_epoch,
-        COALESCE(
-            CASE
-                WHEN t.relpages > 0 AND t.reltuples > 0 THEN
-                    GREATEST(0.0,
-                        (i.relpages::float8 / NULLIF(t.relpages, 0)::float8 * 100.0)
-                        - (i.reltuples::float8 / NULLIF(t.reltuples, 0)::float8 * 100.0)
-                    )
-                ELSE 0.0
-            END,
-            0.0
-        )                                                                    AS estimated_bloat_percent
+        ("#,
+    btree_bloat_estimate_sql!(),
+    r#")::float8                                                              AS estimated_bloat_percent
     FROM pg_index x
     JOIN pg_class i   ON i.oid  = x.indexrelid
     JOIN pg_class t   ON t.oid  = x.indrelid
@@ -385,11 +429,13 @@ pub const GET_PLAN_INDEXES: &str = r#"
     WHERE n.nspname = $1
       AND i.relkind = 'i'
     ORDER BY i.relname
-"#;
+"#
+);
 
 /// Fallback variant for PostgreSQL < 13 which lacks the last_idx_scan column.
 /// Identical to GET_PLAN_INDEXES but returns NULL for last_scan and last_idx_scan_epoch.
-pub const GET_PLAN_INDEXES_COMPAT: &str = r#"
+pub const GET_PLAN_INDEXES_COMPAT: &str = concat!(
+    r#"
     SELECT
         n.nspname                                                            AS schema_name,
         t.relname                                                            AS table_name,
@@ -400,17 +446,9 @@ pub const GET_PLAN_INDEXES_COMPAT: &str = r#"
         COALESCE(s.idx_scan, 0)                                              AS scan_count,
         NULL::text                                                           AS last_scan,
         NULL::bigint                                                         AS last_idx_scan_epoch,
-        COALESCE(
-            CASE
-                WHEN t.relpages > 0 AND t.reltuples > 0 THEN
-                    GREATEST(0.0,
-                        (i.relpages::float8 / NULLIF(t.relpages, 0)::float8 * 100.0)
-                        - (i.reltuples::float8 / NULLIF(t.reltuples, 0)::float8 * 100.0)
-                    )
-                ELSE 0.0
-            END,
-            0.0
-        )                                                                    AS estimated_bloat_percent
+        ("#,
+    btree_bloat_estimate_sql!(),
+    r#")::float8                                                              AS estimated_bloat_percent
     FROM pg_index x
     JOIN pg_class i   ON i.oid  = x.indexrelid
     JOIN pg_class t   ON t.oid  = x.indrelid
@@ -420,7 +458,8 @@ pub const GET_PLAN_INDEXES_COMPAT: &str = r#"
     WHERE n.nspname = $1
       AND i.relkind = 'i'
     ORDER BY i.relname
-"#;
+"#
+);
 
 #[cfg(test)]
 mod tests {
