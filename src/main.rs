@@ -145,7 +145,7 @@ struct Args {
         long,
         default_value = "btree",
         value_parser = clap::value_parser!(IndexFilterType),
-        help = "Index type to reindex: 'btree' for regular b-tree indexes, 'constraint' for primary keys and unique constraints, 'all' for all index types"
+        help = "Index type to reindex: 'btree' for b-tree indexes (excluding primary key and unique indexes), 'constraint' for primary key and unique indexes (any access method), 'all' for every index except primary key and unique indexes (any access method)"
     )]
     index_type: IndexFilterType,
 
@@ -215,7 +215,7 @@ struct Args {
     #[arg(
         long,
         value_name = "PERCENTAGE",
-        help = "Reindex only indexes with bloat ratio above this percentage (0-100). If not specified, all indexes will be reindexed."
+        help = "Reindex only indexes whose estimated bloat is at or above this percentage (0-100). The estimate is derived from page and tuple counts; it is indicative, not a measured index density. If not specified, all indexes will be reindexed."
     )]
     reindex_only_bloated: Option<u8>,
 
@@ -1726,4 +1726,125 @@ async fn process_database(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod config_file_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// A Config with every field set. Written as a full struct literal (no `..`),
+    /// so adding a field to `Config` without listing it here does not compile.
+    fn config_with_every_field() -> Config {
+        Config {
+            host: Some("h".into()),
+            port: Some(5432),
+            database: Some("d".into()),
+            username: Some("u".into()),
+            password: Some("p".into()),
+            schema: Some("s".into()),
+            discover_all_schemas: Some(false),
+            table: Some("t".into()),
+            dry_run: Some(false),
+            threads: Some(1),
+            skip_inactive_replication_slots: Some(false),
+            skip_sync_replication_connection: Some(false),
+            skip_active_vacuums: Some(false),
+            max_size_gb: Some(1),
+            min_size_gb: Some(0),
+            index_type: Some("btree".into()),
+            maintenance_work_mem_gb: Some(1),
+            max_parallel_maintenance_workers: Some(2),
+            maintenance_io_concurrency: Some(10),
+            lock_timeout_seconds: Some(0),
+            log_file: Some("l".into()),
+            log_format: Some("text".into()),
+            reindex_only_bloated: Some(15),
+            concurrently: Some(true),
+            clean_orphaned_indexes: Some(false),
+            sslmode: Some("disable".into()),
+            ssl_ca_cert: Some("c".into()),
+            ssl_client_cert: Some("c".into()),
+            ssl_client_key: Some("k".into()),
+            exclude_indexes: Some("i".into()),
+            resume: Some(false),
+            comment: Some(false),
+            silence_mode: Some(false),
+            order_by_size: Some("asc".into()),
+            ask_confirmation: Some(false),
+            include_partitions: Some(false),
+            analyze_tables: Some("t".into()),
+            max_replica_lag_bytes: Some(1),
+            max_replica_lag_wait_secs: Some(1800),
+            pacing_ms: Some(10),
+            log_statement: Some("all".into()),
+            tablespace: Some("ts".into()),
+        }
+    }
+
+    fn known_config_keys() -> BTreeSet<String> {
+        toml::Value::try_from(config_with_every_field())
+            .expect("Config serializes to TOML")
+            .as_table()
+            .expect("Config serializes to a table")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Splits an example-file line into (key, value-text) if it is a setting,
+    /// either active (`key = value`) or commented out (`# key = value`).
+    fn setting_from_line(line: &str) -> Option<(String, String)> {
+        let body = line.trim_start().strip_prefix('#').unwrap_or(line.trim_start()).trim_start();
+        let (name, _) = body.split_once('=')?;
+        let name = name.trim_end();
+        let looks_like_key = name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        looks_like_key.then(|| (name.to_string(), body.to_string()))
+    }
+
+    const EXAMPLE: &str = include_str!("../config.example.toml");
+
+    #[test]
+    fn config_example_only_documents_known_keys() {
+        let known = known_config_keys();
+        let unknown: Vec<String> = EXAMPLE
+            .lines()
+            .filter_map(setting_from_line)
+            .map(|(key, _)| key)
+            .filter(|key| !known.contains(key))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "config.example.toml documents keys that Config does not read: {:?}",
+            unknown
+        );
+    }
+
+    #[test]
+    fn config_example_every_setting_has_a_valid_value() {
+        for line in EXAMPLE.lines() {
+            if let Some((_, uncommented)) = setting_from_line(line) {
+                toml::from_str::<Config>(&uncommented).unwrap_or_else(|e| {
+                    panic!("config.example.toml line does not parse as Config: {line:?}: {e}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn config_example_active_settings_parse_as_one_file() {
+        let active: String = EXAMPLE
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
+            .map(|l| format!("{l}\n"))
+            .collect();
+        toml::from_str::<Config>(&active).expect("active settings of the example parse together");
+    }
+
+    #[test]
+    fn config_example_documents_ssl_with_real_key() {
+        assert!(!EXAMPLE.lines().any(|l| l.starts_with("ssl ") || l.starts_with("ssl-self-signed")));
+        assert!(EXAMPLE.lines().any(|l| l.starts_with("sslmode = ")));
+    }
 }
