@@ -1,4 +1,7 @@
 use crate::checks;
+/// How often a worker re-checks for long-running transactions while waiting (ms)
+pub const LONG_TXN_POLL_MS: u64 = 2000;
+
 use crate::config::{DEFAULT_RETRY_DELAY_MS, MAX_REINDEX_RETRIES, REINDEX_RETRY_DELAY_SECS};
 use crate::logging;
 use crate::memory_table::SharedIndexMemoryTable;
@@ -594,6 +597,7 @@ pub async fn worker_with_memory_table(
     let client = Arc::new(client);
 
     let mut lag_throttle_start: Option<std::time::Instant> = None;
+    let mut long_txn_wait_started: Option<std::time::Instant> = None;
 
     // Process indexes until none are available or cancellation is requested
     while memory_table.has_pending_indexes().await {
@@ -659,6 +663,93 @@ pub async fn worker_with_memory_table(
         }
 
         // Pacing delay before each acquisition attempt
+        // Long-running transaction check: pause, warn or stop before acquiring the next index
+        if config.long_txn_age_secs > 0 {
+            let fetched = config
+                .long_txn_cache
+                .get_or_fetch(checks::LONG_TXN_CACHE_TTL, || {
+                    checks::get_long_running_transactions(&client, config.long_txn_age_secs)
+                })
+                .await;
+            match fetched {
+                Err(e) => {
+                    logger.log(
+                        logging::LogLevel::Warning,
+                        &format!(
+                            "[worker {}] long-transaction check failed, continuing without it: {}",
+                            worker_id, e
+                        ),
+                    );
+                }
+                Ok(report) => {
+                    let waited_secs = long_txn_wait_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    match checks::decide_long_txn(
+                        config.long_txn_action,
+                        &report,
+                        waited_secs,
+                        config.long_txn_wait_secs,
+                    ) {
+                        checks::LongTxnDecision::Proceed => {
+                            long_txn_wait_started = None;
+                        }
+                        checks::LongTxnDecision::Warn(lines) => {
+                            long_txn_wait_started = None;
+                            if config.long_txn_cache.warning_due(checks::LONG_TXN_WARN_INTERVAL) {
+                                for line in lines {
+                                    logger.log(
+                                        logging::LogLevel::Warning,
+                                        &format!("[worker {}] long-running transaction: {}", worker_id, line),
+                                    );
+                                }
+                            }
+                        }
+                        checks::LongTxnDecision::Wait => {
+                            if long_txn_wait_started.is_none() {
+                                long_txn_wait_started = Some(std::time::Instant::now());
+                                if config.long_txn_cache.warning_due(checks::LONG_TXN_WARN_INTERVAL) {
+                                    logger.log(
+                                        logging::LogLevel::Warning,
+                                        &format!(
+                                            "[worker {}] pausing new indexes while long-running transactions are open (wait limit {}s)",
+                                            worker_id, config.long_txn_wait_secs
+                                        ),
+                                    );
+                                    for line in checks::describe_report(&report, checks::LONG_TXN_LIST_LIMIT) {
+                                        logger.log(
+                                            logging::LogLevel::Warning,
+                                            &format!("[worker {}] long-running transaction: {}", worker_id, line),
+                                        );
+                                    }
+                                }
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(tokio::time::Duration::from_millis(LONG_TXN_POLL_MS)) => {}
+                                _ = cancel_rx.changed() => { break; }
+                            }
+                            continue;
+                        }
+                        checks::LongTxnDecision::Stop(lines) => {
+                            logger.log(
+                                logging::LogLevel::Error,
+                                &format!(
+                                    "[worker {}] long-running transactions block the rebuild (action: {}, waited {}s, limit {}s) — stopping; remaining indexes will be marked skipped",
+                                    worker_id, config.long_txn_action, waited_secs, config.long_txn_wait_secs
+                                ),
+                            );
+                            for line in lines {
+                                logger.log(
+                                    logging::LogLevel::Error,
+                                    &format!("[worker {}] long-running transaction: {}", worker_id, line),
+                                );
+                            }
+                            checks::request_long_txn_stop();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         if config.pacing_ms > 0 {
             tokio::time::sleep(tokio::time::Duration::from_millis(config.pacing_ms)).await;
         }

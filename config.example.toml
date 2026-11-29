@@ -64,6 +64,11 @@ clean-orphaned-indexes = false  # Built-in default: false
 # max-replica-lag-bytes = 104857600  # Built-in default: unset (no throttling). Pause new work above this lag
 # max-replica-lag-wait-secs = 1800  # Built-in default: 1800. Stop workers if lag stays above the limit this long
 
+# Long-running transactions (sessions holding a snapshot or lock, and prepared transactions)
+# max-transaction-age-seconds = 1800  # Built-in default: 1800. 0 turns the check off
+# long-transaction-action = "wait"  # "wait" (default), "warn" or "abort"
+# long-transaction-wait-secs = 60  # Built-in default: 60. With "wait": how long to wait before stopping (exit code 3)
+
 # Pacing
 # pacing-ms = 10  # Built-in default: 10. Sleep before each index acquisition
 

@@ -1872,3 +1872,198 @@ fn test_pgpass_correct_permissions_no_warning() {
         .assert()
         .stderr(predicate::str::contains("WARNING").not());
 }
+
+// ---------------------------------------------------------------------------
+// Unknown keys in configuration files are reported, never fatal (no DB needed:
+// the connection targets a closed port, so the run fails after the warnings).
+// ---------------------------------------------------------------------------
+
+fn write_config(contents: &str) -> NamedTempFile {
+    let file = Builder::new().suffix(".toml").tempfile().unwrap();
+    writeln!(file.as_file(), "{}", contents).unwrap();
+    file
+}
+
+#[test]
+fn config_unknown_key_warns_with_suggestion_and_logs_it() {
+    let config = write_config("ssl = true\nsslmode = \"disable\"\n");
+    let log_dir = tempfile::TempDir::new().unwrap();
+    let log_path = log_dir.path().join("unknown_keys.log");
+
+    get_cmd()
+        .arg("--config")
+        .arg(config.path())
+        .arg("--log-file")
+        .arg(&log_path)
+        .arg("--silence-mode")
+        .arg("--schema")
+        .arg("public")
+        .arg("--dry-run")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Unknown key 'ssl'"))
+        .stderr(predicate::str::contains("Did you mean 'sslmode'?"));
+
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(log.contains("Unknown key 'ssl'"), "warning should also be in the log file: {log}");
+}
+
+#[test]
+fn config_with_only_valid_keys_has_no_unknown_key_warning() {
+    let config = write_config("host = \"127.0.0.1\"\nport = 1\nthreads = 1\nsslmode = \"disable\"\n");
+    let log_dir = tempfile::TempDir::new().unwrap();
+
+    get_cmd()
+        .arg("--config")
+        .arg(config.path())
+        .arg("--log-file")
+        .arg(log_dir.path().join("valid_keys.log"))
+        .arg("--silence-mode")
+        .arg("--schema")
+        .arg("public")
+        .arg("--dry-run")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Unknown key").not());
+}
+
+#[test]
+fn shipped_config_example_has_no_unknown_key_warning() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml");
+    let log_dir = tempfile::TempDir::new().unwrap();
+
+    get_cmd()
+        .arg("--config")
+        .arg(example)
+        .arg("--log-file")
+        .arg(log_dir.path().join("example.log"))
+        .arg("--silence-mode")
+        .arg("--dry-run")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Unknown key").not());
+}
+
+#[test]
+fn plan_config_unknown_key_warns_on_stderr() {
+    let config = write_config("host = \"127.0.0.1\"\nsort_by = \"bloat\"\n");
+
+    get_cmd()
+        .arg("plan")
+        .arg("--config")
+        .arg(config.path())
+        .arg("--schema")
+        .arg("public")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Unknown key 'sort_by'"))
+        .stderr(predicate::str::contains("Did you mean 'sort-by'?"));
+}
+
+#[test]
+fn plan_config_accepts_keys_shared_with_main_run() {
+    let config = write_config("host = \"127.0.0.1\"\nthreads = 2\nsort-by = \"bloat\"\n");
+
+    get_cmd()
+        .arg("plan")
+        .arg("--config")
+        .arg(config.path())
+        .arg("--schema")
+        .arg("public")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Unknown key").not());
+}
+
+// ---------------------------------------------------------------------------
+// Long-running transaction check: flags, values and TOML keys (no DB needed)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_help_lists_long_transaction_flags() {
+    get_cmd()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--max-transaction-age-seconds"))
+        .stdout(predicate::str::contains("--long-transaction-action"))
+        .stdout(predicate::str::contains("--long-transaction-wait-secs"));
+}
+
+#[test]
+fn test_invalid_long_transaction_action_is_rejected() {
+    get_cmd()
+        .args(["--schema", "public", "--long-transaction-action", "stop"])
+        .env_clear()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("long-transaction-action").or(predicate::str::contains("warn, wait, abort")));
+}
+
+#[test]
+fn test_negative_transaction_age_is_rejected() {
+    get_cmd()
+        .args(["--schema", "public", "--max-transaction-age-seconds=-5"])
+        .env_clear()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("max-transaction-age-seconds"));
+}
+
+#[test]
+fn test_long_transaction_toml_keys_are_accepted() {
+    let config = write_config(
+        "max-transaction-age-seconds = 0\nlong-transaction-action = \"warn\"\nlong-transaction-wait-secs = 5\n",
+    );
+    let log_dir = tempfile::TempDir::new().unwrap();
+    get_cmd()
+        .arg("--config")
+        .arg(config.path())
+        .arg("--log-file")
+        .arg(log_dir.path().join("keys.log"))
+        .arg("--silence-mode")
+        .arg("--schema")
+        .arg("public")
+        .arg("--dry-run")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Unknown key").not());
+}
+
+#[test]
+fn test_invalid_long_transaction_action_in_toml_is_reported() {
+    let config = write_config("long-transaction-action = \"stop\"\n");
+    let log_dir = tempfile::TempDir::new().unwrap();
+    get_cmd()
+        .arg("--config")
+        .arg(config.path())
+        .arg("--log-file")
+        .arg(log_dir.path().join("bad_action.log"))
+        .arg("--silence-mode")
+        .arg("--schema")
+        .arg("public")
+        .arg("--dry-run")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Invalid long-transaction-action 'stop'"));
+}
