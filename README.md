@@ -181,7 +181,7 @@ pg-reindexer --config config.toml
 pg-reindexer --config config.toml --threads 8
 ```
 
-See `config.example.toml` in the repository for a complete reference. Configuration precedence: CLI arguments → config file → environment variables → defaults.
+See `config.example.toml` in the repository for a complete reference. Configuration precedence: CLI arguments → config file → environment variables → defaults. A key the tool does not recognise is reported as a warning (with a suggestion when a known key is close) and otherwise ignored, so a misspelt key does not silently change behaviour without a message.
 
 ## Environment Variables
 

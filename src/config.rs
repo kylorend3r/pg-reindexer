@@ -42,3 +42,155 @@ pub fn effective_maintenance_workers(max_parallel_maintenance_workers: u64) -> u
         max_parallel_maintenance_workers
     }
 }
+
+/// Every top-level key the main run reads from a TOML configuration file, as written in the file.
+/// A unit test in `main.rs` keeps this list in sync with the `Config` struct.
+pub const CONFIG_FILE_KEYS: &[&str] = &[
+    "host",
+    "port",
+    "database",
+    "username",
+    "password",
+    "schema",
+    "discover-all-schemas",
+    "table",
+    "dry-run",
+    "threads",
+    "skip-inactive-replication-slots",
+    "skip-sync-replication-connection",
+    "skip-active-vacuums",
+    "max-size-gb",
+    "min-size-gb",
+    "index-type",
+    "maintenance-work-mem-gb",
+    "max-parallel-maintenance-workers",
+    "maintenance-io-concurrency",
+    "lock-timeout-seconds",
+    "log-file",
+    "log-format",
+    "reindex-only-bloated",
+    "concurrently",
+    "clean-orphaned-indexes",
+    "sslmode",
+    "ssl-ca-cert",
+    "ssl-client-cert",
+    "ssl-client-key",
+    "exclude-indexes",
+    "resume",
+    "comment",
+    "silence-mode",
+    "order-by-size",
+    "ask-confirmation",
+    "include-partitions",
+    "analyze-tables",
+    "max-replica-lag-bytes",
+    "max-replica-lag-wait-secs",
+    "pacing-ms",
+    "log-statement",
+    "tablespace",
+];
+
+/// A top-level key in a configuration file that no known setting uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownConfigKey {
+    pub key: String,
+    /// The known key the user probably meant, when one is close enough.
+    pub suggestion: Option<String>,
+}
+
+/// Finds top-level keys in `content` (TOML) that are not in `known`.
+/// Content that is not valid TOML yields no keys; the caller's own parse reports that error.
+pub fn find_unknown_config_keys(content: &str, known: &[&str]) -> Vec<UnknownConfigKey> {
+    let Ok(table) = toml::from_str::<toml::Table>(content) else {
+        return Vec::new();
+    };
+    table
+        .keys()
+        .filter(|key| !known.contains(&key.as_str()))
+        .map(|key| UnknownConfigKey {
+            key: key.clone(),
+            suggestion: suggest_known_key(key, known),
+        })
+        .collect()
+}
+
+/// Suggests a known key: a known key that starts with the unknown one (`ssl` -> `sslmode`),
+/// or the nearest known key within two edits (`dry_run` -> `dry-run`).
+fn suggest_known_key(key: &str, known: &[&str]) -> Option<String> {
+    if let Some(prefix_match) = known.iter().find(|k| k.starts_with(key) && !key.is_empty()) {
+        return Some(prefix_match.to_string());
+    }
+    known
+        .iter()
+        .map(|k| (edit_distance(key, k), *k))
+        .filter(|(d, _)| *d <= 2)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k.to_string())
+}
+
+/// Levenshtein distance between two strings, counted in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut curr = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            curr[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(curr[j] + 1);
+        }
+        prev = curr;
+    }
+    prev[b.len()]
+}
+
+/// Human-readable warning for one unknown key in the file at `path`.
+pub fn unknown_key_warning(path: &str, unknown: &UnknownConfigKey) -> String {
+    match &unknown.suggestion {
+        Some(s) => format!(
+            "Unknown key '{}' in configuration file '{}' is ignored. Did you mean '{}'?",
+            unknown.key, path, s
+        ),
+        None => format!(
+            "Unknown key '{}' in configuration file '{}' is ignored.",
+            unknown.key, path
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_distance_basics() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("abc", "abc"), 0);
+        assert_eq!(edit_distance("dry_run", "dry-run"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn suggests_prefix_and_near_keys() {
+        assert_eq!(suggest_known_key("ssl", CONFIG_FILE_KEYS).as_deref(), Some("sslmode"));
+        assert_eq!(suggest_known_key("dry_run", CONFIG_FILE_KEYS).as_deref(), Some("dry-run"));
+        assert_eq!(suggest_known_key("threds", CONFIG_FILE_KEYS).as_deref(), Some("threads"));
+        assert_eq!(suggest_known_key("zzzzzzzz", CONFIG_FILE_KEYS), None);
+    }
+
+    #[test]
+    fn finds_only_unknown_top_level_keys() {
+        let content = "host = \"h\"\nssl = true\ndry_run = false\nthreads = 2\n";
+        let mut found = find_unknown_config_keys(content, CONFIG_FILE_KEYS);
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].key, "dry_run");
+        assert_eq!(found[0].suggestion.as_deref(), Some("dry-run"));
+        assert_eq!(found[1].key, "ssl");
+        assert_eq!(found[1].suggestion.as_deref(), Some("sslmode"));
+    }
+
+    #[test]
+    fn invalid_toml_yields_no_warnings() {
+        assert!(find_unknown_config_keys("not = [valid", CONFIG_FILE_KEYS).is_empty());
+    }
+}
