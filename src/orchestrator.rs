@@ -73,6 +73,12 @@ pub struct WorkerConfig {
     pub log_statement: LogStatement,
     pub tablespace: Option<String>,
     pub comment: bool,
+    /// Transactions older than this (seconds) count as long-running; 0 disables the check
+    pub long_txn_age_secs: u64,
+    pub long_txn_action: crate::types::LongTransactionAction,
+    pub long_txn_wait_secs: u64,
+    /// Shared by all workers so they do not each query pg_stat_activity for every index
+    pub long_txn_cache: std::sync::Arc<crate::checks::LongTxnCache>,
 }
 
 /// Orchestrator for managing reindexing operations
@@ -293,6 +299,11 @@ impl ReindexOrchestrator {
     }
 
     /// Get final statistics and log completion message
+    /// Connection used by the orchestrator for run-level queries
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
     pub async fn finalize_and_log_completion(
         &self,
         memory_table: Arc<memory_table::SharedIndexMemoryTable>,

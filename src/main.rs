@@ -1,6 +1,7 @@
 use pg_reindexer::connection::{create_connection_ssl, set_session_parameters, ConnectionConfig};
 use pg_reindexer::plan::PlanArgs;
-use pg_reindexer::types::{IndexFilterType, LogFormat, LogStatement, SslMode};
+use pg_reindexer::types::{IndexFilterType, LogFormat, LogStatement, LongTransactionAction, SslMode};
+use pg_reindexer::config::{DEFAULT_LONG_TRANSACTION_WAIT_SECS, DEFAULT_MAX_TRANSACTION_AGE_SECS};
 use pg_reindexer::{logging, memory_table, orchestrator, queries, schema, state, validation};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -122,6 +123,31 @@ struct Args {
         help = "Sleep duration in milliseconds before each index acquisition attempt to reduce platform pressure (default: 10)"
     )]
     pacing_ms: Option<u64>,
+
+    /// Transactions open longer than this many seconds count as long-running (0 = check off)
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "Transactions in this database open longer than this many seconds are treated as long-running (default: 1800). Set to 0 to turn the check off. Only sessions holding a snapshot or a relation lock, and prepared transactions, are counted."
+    )]
+    max_transaction_age_seconds: Option<u64>,
+
+    /// What to do when a long-running transaction is found
+    #[arg(
+        long,
+        value_name = "ACTION",
+        value_parser = clap::value_parser!(LongTransactionAction),
+        help = "What to do when a long-running transaction is found: 'wait' (default: pause new indexes until it ends, give up after --long-transaction-wait-secs), 'warn' (log and carry on), 'abort' (stop the run)"
+    )]
+    long_transaction_action: Option<LongTransactionAction>,
+
+    /// How long to keep waiting for a long-running transaction before giving up
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        help = "With --long-transaction-action wait: how long to keep waiting, continuously, for long-running transactions to end before stopping the run (default: 60)"
+    )]
+    long_transaction_wait_secs: Option<u64>,
 
     /// Maximum index size in GB (default: 1024 GB = 1TB)
     #[arg(
@@ -393,6 +419,9 @@ struct Config {
     pacing_ms: Option<u64>,
     log_statement: Option<String>,
     tablespace: Option<String>,
+    max_transaction_age_seconds: Option<u64>,
+    long_transaction_action: Option<String>,
+    long_transaction_wait_secs: Option<u64>,
 }
 
 fn resolve_env_interpolation(value: Option<String>) -> Option<String> {
@@ -662,6 +691,20 @@ fn merge_config(config_file: Config, mut args: Args) -> Args {
     if args.tablespace.is_none() {
         args.tablespace = config_file.tablespace;
     }
+    if args.max_transaction_age_seconds.is_none() {
+        args.max_transaction_age_seconds = config_file.max_transaction_age_seconds;
+    }
+    if args.long_transaction_action.is_none() {
+        if let Some(ref action_str) = config_file.long_transaction_action {
+            match action_str.parse::<LongTransactionAction>() {
+                Ok(action) => args.long_transaction_action = Some(action),
+                Err(e) => eprintln!("Warning: {}", e),
+            }
+        }
+    }
+    if args.long_transaction_wait_secs.is_none() {
+        args.long_transaction_wait_secs = config_file.long_transaction_wait_secs;
+    }
 
     args
 }
@@ -858,6 +901,10 @@ async fn main() -> Result<()> {
                 );
                 continue;
             } else {
+                if e.downcast_ref::<pg_reindexer::checks::LongTransactionStop>().is_some() {
+                    logger_arc.log(logging::LogLevel::Error, &e.to_string());
+                    std::process::exit(pg_reindexer::checks::LONG_TXN_EXIT_CODE);
+                }
                 return Err(e);
             }
         }
@@ -877,6 +924,9 @@ async fn main() -> Result<()> {
         );
     }
 
+    if pg_reindexer::checks::long_txn_stop_requested() {
+        std::process::exit(pg_reindexer::checks::LONG_TXN_EXIT_CODE);
+    }
     Ok(())
 }
 
@@ -1349,6 +1399,7 @@ async fn process_database(
 
     if args.dry_run {
         logger_arc.log_dry_run(&indexes, args.concurrently, args.tablespace.as_deref(), args.comment);
+        dry_run_long_transaction_report(&client, &args, &logger_arc).await;
         return Ok(());
     }
 
@@ -1609,6 +1660,10 @@ async fn process_database(
         }
     });
 
+    // Preflight long-transaction check: once, before any worker starts
+    let long_txn_cache = Arc::new(pg_reindexer::checks::LongTxnCache::new());
+    long_transaction_preflight(orchestrator.client(), &args, &logger_arc, &cancel_rx, &long_txn_cache).await?;
+
     // Create worker configuration
     let worker_config = orchestrator::WorkerConfig {
         maintenance_work_mem_gb: args.maintenance_work_mem_gb,
@@ -1632,6 +1687,10 @@ async fn process_database(
         log_statement: args.log_statement,
         tablespace: args.tablespace.clone(),
         comment: args.comment,
+        long_txn_age_secs: args.max_transaction_age_seconds.unwrap_or(DEFAULT_MAX_TRANSACTION_AGE_SECS),
+        long_txn_action: args.long_transaction_action.unwrap_or_default(),
+        long_txn_wait_secs: args.long_transaction_wait_secs.unwrap_or(DEFAULT_LONG_TRANSACTION_WAIT_SECS),
+        long_txn_cache: long_txn_cache.clone(),
     };
 
     // Create and spawn worker tasks
@@ -1738,6 +1797,14 @@ async fn process_database(
         )
         .await;
 
+    // A worker stopped because of a long-running transaction: report it as its own failure
+    if pg_reindexer::checks::long_txn_stop_requested() && !was_cancelled && !*cancel_rx.borrow() {
+        return Err(pg_reindexer::checks::LongTransactionStop(
+            "Run stopped by the long-running transaction check; remaining indexes were marked skipped and can be picked up with --resume".to_string(),
+        )
+        .into());
+    }
+
     // Return error if there were worker errors and not cancelled
     if error_count > 0 && !was_cancelled && !*cancel_rx.borrow() {
         return Err(anyhow::anyhow!(
@@ -1800,6 +1867,9 @@ mod config_file_tests {
             pacing_ms: Some(10),
             log_statement: Some("all".into()),
             tablespace: Some("ts".into()),
+            max_transaction_age_seconds: Some(1800),
+            long_transaction_action: Some("wait".into()),
+            long_transaction_wait_secs: Some(60),
         }
     }
 
@@ -1880,5 +1950,135 @@ mod config_file_tests {
     fn config_example_documents_ssl_with_real_key() {
         assert!(!EXAMPLE.lines().any(|l| l.starts_with("ssl ") || l.starts_with("ssl-self-signed")));
         assert!(EXAMPLE.lines().any(|l| l.starts_with("sslmode = ")));
+    }
+}
+
+
+/// Runs the long-transaction check once before workers start.
+/// `warn` logs and continues, `wait` pauses until the transactions end or the wait limit is hit,
+/// `abort` (or a wait that gives up) returns `LongTransactionStop` and nothing is reindexed.
+async fn long_transaction_preflight(
+    client: &tokio_postgres::Client,
+    args: &Args,
+    logger: &Arc<logging::Logger>,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    cache: &pg_reindexer::checks::LongTxnCache,
+) -> Result<()> {
+    use pg_reindexer::checks::{self, LongTxnDecision};
+    let age = args.max_transaction_age_seconds.unwrap_or(DEFAULT_MAX_TRANSACTION_AGE_SECS);
+    if age == 0 {
+        return Ok(());
+    }
+    let action = args.long_transaction_action.unwrap_or_default();
+    let limit = args.long_transaction_wait_secs.unwrap_or(DEFAULT_LONG_TRANSACTION_WAIT_SECS);
+    let mut wait_started: Option<std::time::Instant> = None;
+
+    loop {
+        let report = match cache
+            .get_or_fetch(checks::LONG_TXN_CACHE_TTL, || checks::get_long_running_transactions(client, age))
+            .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                logger.log(
+                    logging::LogLevel::Warning,
+                    &format!("Long-transaction check failed, continuing without it: {}", e),
+                );
+                return Ok(());
+            }
+        };
+        let waited = wait_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        match checks::decide_long_txn(action, &report, waited, limit) {
+            LongTxnDecision::Proceed => return Ok(()),
+            LongTxnDecision::Warn(lines) => {
+                for line in lines {
+                    logger.log(logging::LogLevel::Warning, &format!("Long-running transaction: {}", line));
+                }
+                return Ok(());
+            }
+            LongTxnDecision::Wait => {
+                if wait_started.is_none() {
+                    wait_started = Some(std::time::Instant::now());
+                    logger.log(
+                        logging::LogLevel::Warning,
+                        &format!(
+                            "Long-running transactions found; waiting for them to end before starting (action: wait, limit {}s)",
+                            limit
+                        ),
+                    );
+                    for line in checks::describe_report(&report, checks::LONG_TXN_LIST_LIMIT) {
+                        logger.log(logging::LogLevel::Warning, &format!("Long-running transaction: {}", line));
+                    }
+                }
+                if *cancel_rx.borrow() {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(pg_reindexer::index_operations::LONG_TXN_POLL_MS)).await;
+            }
+            LongTxnDecision::Stop(lines) => {
+                logger.log(
+                    logging::LogLevel::Error,
+                    &format!(
+                        "Long-running transactions block the rebuild (action: {}, waited {}s); refusing to start. Nothing was reindexed; use --resume after they end",
+                        action, waited
+                    ),
+                );
+                for line in lines {
+                    logger.log(logging::LogLevel::Error, &format!("Long-running transaction: {}", line));
+                }
+                checks::request_long_txn_stop();
+                return Err(checks::LongTransactionStop(
+                    "Long-running transaction check stopped the run before any index was reindexed".to_string(),
+                )
+                .into());
+            }
+        }
+    }
+}
+
+/// Dry run: reports what the long-transaction check finds and what the real run would do.
+async fn dry_run_long_transaction_report(
+    client: &tokio_postgres::Client,
+    args: &Args,
+    logger: &Arc<logging::Logger>,
+) {
+    use pg_reindexer::checks::{self, LongTxnDecision};
+    let age = args.max_transaction_age_seconds.unwrap_or(DEFAULT_MAX_TRANSACTION_AGE_SECS);
+    if age == 0 {
+        logger.log(logging::LogLevel::Info, "Long-transaction check: off (--max-transaction-age-seconds 0)");
+        return;
+    }
+    let action = args.long_transaction_action.unwrap_or_default();
+    let limit = args.long_transaction_wait_secs.unwrap_or(DEFAULT_LONG_TRANSACTION_WAIT_SECS);
+    let report = match checks::get_long_running_transactions(client, age).await {
+        Ok(report) => report,
+        Err(e) => {
+            logger.log(logging::LogLevel::Warning, &format!("Long-transaction check failed: {}", e));
+            return;
+        }
+    };
+    match checks::decide_long_txn(action, &report, 0, limit) {
+        LongTxnDecision::Proceed => logger.log(
+            logging::LogLevel::Info,
+            &format!("Long-transaction check: no transaction older than {}s found", age),
+        ),
+        LongTxnDecision::Warn(lines) => {
+            logger.log(logging::LogLevel::Info, "Long-transaction check (dry run): a real run would warn and continue:");
+            for line in lines {
+                logger.log(logging::LogLevel::Info, &format!("  {}", line));
+            }
+        }
+        LongTxnDecision::Wait => {
+            logger.log(logging::LogLevel::Info, &format!("Long-transaction check (dry run): a real run would wait up to {}s:", limit));
+            for line in checks::describe_report(&report, checks::LONG_TXN_LIST_LIMIT) {
+                logger.log(logging::LogLevel::Info, &format!("  {}", line));
+            }
+        }
+        LongTxnDecision::Stop(lines) => {
+            logger.log(logging::LogLevel::Info, "Long-transaction check (dry run): a real run would stop before reindexing:");
+            for line in lines {
+                logger.log(logging::LogLevel::Info, &format!("  {}", line));
+            }
+        }
     }
 }
