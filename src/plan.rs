@@ -1,3 +1,4 @@
+use clap::{parser::ValueSource, ArgMatches};
 use crate::connection::{ConnectionConfig, create_connection_ssl};
 use crate::logging::Logger;
 use crate::queries::{GET_PLAN_INDEXES, GET_PLAN_INDEXES_COMPAT};
@@ -130,7 +131,10 @@ fn load_plan_config(path: &str) -> Result<PlanConfig> {
         .with_context(|| format!("Failed to parse TOML configuration file: {}", path))
 }
 
-fn merge_plan_config(cfg: PlanConfig, mut args: PlanArgs) -> PlanArgs {
+fn merge_plan_config(cfg: PlanConfig, mut args: PlanArgs, matches: &ArgMatches) -> PlanArgs {
+    // A value typed on the command line wins over the file, even if it equals the default
+    let from_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+
     if args.host.is_none() {
         args.host = cfg.host;
     }
@@ -149,10 +153,10 @@ fn merge_plan_config(cfg: PlanConfig, mut args: PlanArgs) -> PlanArgs {
     if args.schema.is_none() {
         args.schema = cfg.schema;
     }
-    if !args.discover_all_schemas {
+    if !from_cli("discover_all_schemas") {
         args.discover_all_schemas = cfg.discover_all_schemas.unwrap_or(false);
     }
-    if args.sslmode == SslMode::Disable {
+    if !from_cli("sslmode") {
         if let Some(ref mode_str) = cfg.sslmode {
             if let Ok(mode) = mode_str.parse::<SslMode>() {
                 args.sslmode = mode;
@@ -168,12 +172,12 @@ fn merge_plan_config(cfg: PlanConfig, mut args: PlanArgs) -> PlanArgs {
     if args.ssl_client_key.is_none() {
         args.ssl_client_key = cfg.ssl_client_key;
     }
-    if args.sort_by == "bloat" {
+    if !from_cli("sort_by") {
         if let Some(s) = cfg.sort_by {
             args.sort_by = s;
         }
     }
-    if args.format == PlanOutputFormat::Json {
+    if !from_cli("format") {
         if let Some(fmt) = cfg.format {
             if let Ok(parsed) = fmt.parse::<PlanOutputFormat>() {
                 args.format = parsed;
@@ -354,10 +358,10 @@ fn output_csv(ranked: &[PlanIndexInfo], dest: &mut dyn Write) -> Result<()> {
 }
 
 /// Entry point for the `plan` subcommand
-pub async fn run_plan(mut args: PlanArgs) -> Result<()> {
+pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
     if let Some(config_path) = args.config.clone() {
         let cfg = load_plan_config(&config_path)?;
-        args = merge_plan_config(cfg, args);
+        args = merge_plan_config(cfg, args, matches);
     }
 
     if args.schema.is_none() && !args.discover_all_schemas {
@@ -470,5 +474,37 @@ mod plan_config_key_tests {
             .collect();
         let listed: BTreeSet<String> = PLAN_CONFIG_KEYS.iter().map(|k| k.to_string()).collect();
         assert_eq!(listed, plan_only, "PLAN_CONFIG_KEYS must list the PlanConfig keys not in CONFIG_FILE_KEYS");
+    }
+}
+
+#[cfg(test)]
+mod plan_precedence_tests {
+    use super::*;
+    use clap::{Args as _, FromArgMatches};
+
+    fn merged(argv: &[&str], toml_text: &str) -> PlanArgs {
+        let matches = PlanArgs::augment_args(clap::Command::new("plan"))
+            .try_get_matches_from(std::iter::once("plan").chain(argv.iter().copied()))
+            .expect("command line parses");
+        let args = PlanArgs::from_arg_matches(&matches).expect("args from matches");
+        merge_plan_config(toml::from_str(toml_text).expect("config parses"), args, &matches)
+    }
+
+    const FILE: &str = "sort-by = \"size\"\nformat = \"csv\"\nsslmode = \"require\"\n";
+
+    #[test]
+    fn typed_defaults_beat_the_file() {
+        let a = merged(&["--sort-by", "bloat", "--format", "json", "--sslmode", "disable"], FILE);
+        assert_eq!(a.sort_by, "bloat");
+        assert_eq!(a.format, PlanOutputFormat::Json);
+        assert_eq!(a.sslmode, SslMode::Disable);
+    }
+
+    #[test]
+    fn file_applies_when_nothing_is_typed() {
+        let a = merged(&[], FILE);
+        assert_eq!(a.sort_by, "size");
+        assert_eq!(a.format, PlanOutputFormat::Csv);
+        assert_eq!(a.sslmode, SslMode::Require);
     }
 }

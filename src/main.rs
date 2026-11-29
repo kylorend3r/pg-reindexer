@@ -4,7 +4,7 @@ use pg_reindexer::types::{IndexFilterType, LogFormat, LogStatement, LongTransact
 use pg_reindexer::config::{DEFAULT_LONG_TRANSACTION_WAIT_SECS, DEFAULT_MAX_TRANSACTION_AGE_SECS};
 use pg_reindexer::{logging, memory_table, orchestrator, queries, schema, state, validation};
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{parser::ValueSource, ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{collections::HashSet, sync::Arc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -249,6 +249,9 @@ struct Args {
     #[arg(
         long,
         default_value = "true",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
         help = "Use REINDEX INDEX CONCURRENTLY for online reindexing. Set to false to use offline reindexing (REINDEX INDEX)."
     )]
     concurrently: bool,
@@ -467,7 +470,11 @@ fn load_config_file(path: &str) -> Result<Config> {
 
 /// Merge configuration file values with CLI arguments
 /// CLI arguments take precedence over config file values
-fn merge_config(config_file: Config, mut args: Args) -> Args {
+fn merge_config(config_file: Config, mut args: Args, matches: &ArgMatches) -> Args {
+    // For arguments that have a built-in default, the value alone cannot tell whether the user
+    // typed it (`--threads 2` looks like the default), so ask clap where the value came from.
+    let from_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+
     // Connection settings
     if args.host.is_none() {
         args.host = config_file.host;
@@ -489,11 +496,9 @@ fn merge_config(config_file: Config, mut args: Args) -> Args {
     if args.schema.is_none() {
         args.schema = config_file.schema;
     }
-    if let Some(discover) = config_file.discover_all_schemas {
-        // Use config value only if CLI didn't explicitly override (when both are provided, CLI takes precedence)
-        // Since we can't detect CLI explicit override perfectly, we check if config has a different value
-        if args.discover_all_schemas != discover {
-            args.discover_all_schemas = discover;
+    if !from_cli("discover_all_schemas") {
+        if let Some(v) = config_file.discover_all_schemas {
+            args.discover_all_schemas = v;
         }
     }
     if args.table.is_none() {
@@ -501,100 +506,86 @@ fn merge_config(config_file: Config, mut args: Args) -> Args {
     }
 
     // Operation settings
-    if let Some(dry_run) = config_file.dry_run {
-        if args.dry_run != dry_run {
-            args.dry_run = dry_run;
+    if !from_cli("dry_run") {
+        if let Some(v) = config_file.dry_run {
+            args.dry_run = v;
         }
     }
-    if args.threads == 2 {
-        // Only use config if CLI didn't override (default is 2)
-        if let Some(threads) = config_file.threads {
-            args.threads = threads;
+    if !from_cli("threads") {
+        if let Some(v) = config_file.threads {
+            args.threads = v;
         }
     }
 
     // Skip flags
-    if let Some(skip_slots) = config_file.skip_inactive_replication_slots {
-        if args.skip_inactive_replication_slots != skip_slots {
-            args.skip_inactive_replication_slots = skip_slots;
+    if !from_cli("skip_inactive_replication_slots") {
+        if let Some(v) = config_file.skip_inactive_replication_slots {
+            args.skip_inactive_replication_slots = v;
         }
     }
-    if let Some(skip_sync) = config_file.skip_sync_replication_connection {
-        if args.skip_sync_replication_connection != skip_sync {
-            args.skip_sync_replication_connection = skip_sync;
+    if !from_cli("skip_sync_replication_connection") {
+        if let Some(v) = config_file.skip_sync_replication_connection {
+            args.skip_sync_replication_connection = v;
         }
     }
-    if let Some(skip_vacuums) = config_file.skip_active_vacuums {
-        if args.skip_active_vacuums != skip_vacuums {
-            args.skip_active_vacuums = skip_vacuums;
+    if !from_cli("skip_active_vacuums") {
+        if let Some(v) = config_file.skip_active_vacuums {
+            args.skip_active_vacuums = v;
         }
     }
 
     // Size settings
-    if args.max_size_gb == 1024 {
-        // Only use config if CLI didn't override (default is 1024)
-        if let Some(max_size) = config_file.max_size_gb {
-            args.max_size_gb = max_size;
+    if !from_cli("max_size_gb") {
+        if let Some(v) = config_file.max_size_gb {
+            args.max_size_gb = v;
         }
     }
-    if args.min_size_gb == 0 {
-        // Only use config if CLI didn't override (default is 0)
-        if let Some(min_size) = config_file.min_size_gb {
-            args.min_size_gb = min_size;
+    if !from_cli("min_size_gb") {
+        if let Some(v) = config_file.min_size_gb {
+            args.min_size_gb = v;
         }
     }
 
     // Index type
-    if args.index_type == IndexFilterType::Btree {
-        // Only use config if CLI didn't override (default is Btree)
-        if let Some(ref index_type_str) = config_file.index_type {
-            if let Ok(index_type) = index_type_str.parse::<IndexFilterType>() {
-                args.index_type = index_type;
-            }
+    if !from_cli("index_type") {
+        if let Some(Ok(v)) = config_file.index_type.as_deref().map(str::parse::<IndexFilterType>) {
+            args.index_type = v;
         }
     }
 
     // Maintenance settings
-    if args.maintenance_work_mem_gb == 1 {
-        // Only use config if CLI didn't override (default is 1)
-        if let Some(mem_gb) = config_file.maintenance_work_mem_gb {
-            args.maintenance_work_mem_gb = mem_gb;
+    if !from_cli("maintenance_work_mem_gb") {
+        if let Some(v) = config_file.maintenance_work_mem_gb {
+            args.maintenance_work_mem_gb = v;
         }
     }
-    if args.max_parallel_maintenance_workers == 2 {
-        // Only use config if CLI didn't override (default is 2)
-        if let Some(workers) = config_file.max_parallel_maintenance_workers {
-            args.max_parallel_maintenance_workers = workers;
+    if !from_cli("max_parallel_maintenance_workers") {
+        if let Some(v) = config_file.max_parallel_maintenance_workers {
+            args.max_parallel_maintenance_workers = v;
         }
     }
-    if args.maintenance_io_concurrency == 10 {
-        // Only use config if CLI didn't override (default is 10)
-        if let Some(io_concurrency) = config_file.maintenance_io_concurrency {
-            args.maintenance_io_concurrency = io_concurrency;
+    if !from_cli("maintenance_io_concurrency") {
+        if let Some(v) = config_file.maintenance_io_concurrency {
+            args.maintenance_io_concurrency = v;
         }
     }
-    if args.lock_timeout_seconds == 0 {
-        // Only use config if CLI didn't override (default is 0)
-        if let Some(timeout) = config_file.lock_timeout_seconds {
-            args.lock_timeout_seconds = timeout;
+    if !from_cli("lock_timeout_seconds") {
+        if let Some(v) = config_file.lock_timeout_seconds {
+            args.lock_timeout_seconds = v;
         }
     }
 
     // Log file
-    if args.log_file == "reindexer.log" {
-        // Only use config if CLI didn't override (default is "reindexer.log")
-        if let Some(log_file) = config_file.log_file {
-            args.log_file = log_file;
+    if !from_cli("log_file") {
+        if let Some(v) = config_file.log_file {
+            args.log_file = v;
         }
     }
 
     // Log format
-    if args.log_format == LogFormat::Text {
-        // Only use config if CLI didn't override (default is Text)
-        if let Some(ref log_format_str) = config_file.log_format {
-            if let Ok(log_format) = log_format_str.parse::<LogFormat>() {
-                args.log_format = log_format;
-            }
+    if !from_cli("log_format") {
+        if let Some(Ok(v)) = config_file.log_format.as_deref().map(str::parse::<LogFormat>) {
+            args.log_format = v;
         }
     }
 
@@ -602,23 +593,21 @@ fn merge_config(config_file: Config, mut args: Args) -> Args {
     if args.reindex_only_bloated.is_none() {
         args.reindex_only_bloated = config_file.reindex_only_bloated;
     }
-    if let Some(concurrent) = config_file.concurrently {
-        if args.concurrently != concurrent {
-            args.concurrently = concurrent;
+    if !from_cli("concurrently") {
+        if let Some(v) = config_file.concurrently {
+            args.concurrently = v;
         }
     }
-    if let Some(clean) = config_file.clean_orphaned_indexes {
-        if args.clean_orphaned_indexes != clean {
-            args.clean_orphaned_indexes = clean;
+    if !from_cli("clean_orphaned_indexes") {
+        if let Some(v) = config_file.clean_orphaned_indexes {
+            args.clean_orphaned_indexes = v;
         }
     }
 
     // SSL settings
-    if args.sslmode == SslMode::Disable {
-        if let Some(ref mode_str) = config_file.sslmode {
-            if let Ok(mode) = mode_str.parse::<SslMode>() {
-                args.sslmode = mode;
-            }
+    if !from_cli("sslmode") {
+        if let Some(Ok(v)) = config_file.sslmode.as_deref().map(str::parse::<SslMode>) {
+            args.sslmode = v;
         }
     }
     if args.ssl_ca_cert.is_none() {
@@ -635,32 +624,32 @@ fn merge_config(config_file: Config, mut args: Args) -> Args {
     if args.exclude_indexes.is_none() {
         args.exclude_indexes = config_file.exclude_indexes;
     }
-    if let Some(resume) = config_file.resume {
-        if args.resume != resume {
-            args.resume = resume;
+    if !from_cli("resume") {
+        if let Some(v) = config_file.resume {
+            args.resume = v;
         }
     }
-    if let Some(comment) = config_file.comment {
-        if args.comment != comment {
-            args.comment = comment;
+    if !from_cli("comment") {
+        if let Some(v) = config_file.comment {
+            args.comment = v;
         }
     }
-    if let Some(silence) = config_file.silence_mode {
-        if args.silence_mode != silence {
-            args.silence_mode = silence;
+    if !from_cli("silence_mode") {
+        if let Some(v) = config_file.silence_mode {
+            args.silence_mode = v;
         }
     }
     if args.order_by_size.is_none() {
         args.order_by_size = config_file.order_by_size;
     }
-    if let Some(ask_conf) = config_file.ask_confirmation {
-        if args.ask_confirmation != ask_conf {
-            args.ask_confirmation = ask_conf;
+    if !from_cli("ask_confirmation") {
+        if let Some(v) = config_file.ask_confirmation {
+            args.ask_confirmation = v;
         }
     }
-    if let Some(include_parts) = config_file.include_partitions {
-        if args.include_partitions != include_parts {
-            args.include_partitions = include_parts;
+    if !from_cli("include_partitions") {
+        if let Some(v) = config_file.include_partitions {
+            args.include_partitions = v;
         }
     }
     if args.analyze_tables.is_none() {
@@ -681,11 +670,9 @@ fn merge_config(config_file: Config, mut args: Args) -> Args {
             args.pacing_ms = Some(v);
         }
     }
-    if args.log_statement == LogStatement::All {
-        if let Some(ref s) = config_file.log_statement {
-            if let Ok(v) = s.parse::<LogStatement>() {
-                args.log_statement = v;
-            }
+    if !from_cli("log_statement") {
+        if let Some(Ok(v)) = config_file.log_statement.as_deref().map(str::parse::<LogStatement>) {
+            args.log_statement = v;
         }
     }
     if args.tablespace.is_none() {
@@ -753,7 +740,8 @@ fn ask_user_confirmation(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut args = Args::parse();
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     if args.password.is_some() {
         eprintln!(
@@ -765,7 +753,10 @@ async fn main() -> Result<()> {
 
     // Dispatch subcommands before the reindex flow
     if let Some(Commands::Plan(plan_args)) = args.subcommand {
-        return pg_reindexer::plan::run_plan(plan_args).await;
+        let plan_matches = matches
+            .subcommand_matches("plan")
+            .context("missing arguments for the plan subcommand")?;
+        return pg_reindexer::plan::run_plan(plan_args, plan_matches).await;
     }
 
     // Load and merge configuration file if provided. Unknown keys are only warned about;
@@ -775,7 +766,7 @@ async fn main() -> Result<()> {
         let config = load_config_file(config_path)
             .context("Failed to load configuration file")?;
         config_warnings = unknown_key_warnings(config_path, pg_reindexer::config::CONFIG_FILE_KEYS)?;
-        args = merge_config(config, args);
+        args = merge_config(config, args, &matches);
     }
 
     // Validate that either schema is provided or discover_all_schemas is enabled
@@ -2080,5 +2071,111 @@ async fn dry_run_long_transaction_report(
                 logger.log(logging::LogLevel::Info, &format!("  {}", line));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod precedence_tests {
+    use super::*;
+
+    /// Parses `argv` as the binary would, then applies `toml_text` as the config file.
+    fn merged(argv: &[&str], toml_text: &str) -> Args {
+        let matches = Args::command()
+            .try_get_matches_from(std::iter::once("pg-reindexer").chain(argv.iter().copied()))
+            .expect("command line parses");
+        let args = Args::from_arg_matches(&matches).expect("args from matches");
+        let config: Config = toml::from_str(toml_text).expect("config parses");
+        merge_config(config, args, &matches)
+    }
+
+    #[test]
+    fn dry_run_flag_beats_dry_run_false_in_file() {
+        assert!(merged(&["--dry-run"], "dry-run = false").dry_run);
+    }
+
+    #[test]
+    fn every_boolean_flag_beats_false_in_file() {
+        let a = merged(
+            &[
+                "--discover-all-schemas",
+                "--dry-run",
+                "--skip-inactive-replication-slots",
+                "--skip-sync-replication-connection",
+                "--skip-active-vacuums",
+                "--clean-orphaned-indexes",
+                "--resume",
+                "--comment",
+                "--silence-mode",
+                "--ask-confirmation",
+                "--include-partitions",
+                "--concurrently",
+            ],
+            "discover-all-schemas = false\ndry-run = false\nskip-inactive-replication-slots = false\n\
+             skip-sync-replication-connection = false\nskip-active-vacuums = false\n\
+             clean-orphaned-indexes = false\nresume = false\ncomment = false\nsilence-mode = false\n\
+             ask-confirmation = false\ninclude-partitions = false\nconcurrently = false\n",
+        );
+        assert!(a.discover_all_schemas && a.dry_run && a.skip_inactive_replication_slots);
+        assert!(a.skip_sync_replication_connection && a.skip_active_vacuums && a.clean_orphaned_indexes);
+        assert!(a.resume && a.comment && a.silence_mode);
+        assert!(a.ask_confirmation && a.include_partitions && a.concurrently);
+    }
+
+    const NON_DEFAULT_VALUES: &str = "threads = 8\nmax-size-gb = 5\nmin-size-gb = 3\nindex-type = \"all\"\n\
+        maintenance-work-mem-gb = 4\nmax-parallel-maintenance-workers = 4\nmaintenance-io-concurrency = 20\n\
+        lock-timeout-seconds = 30\nlog-file = \"file.log\"\nlog-format = \"json\"\nsslmode = \"require\"\n\
+        log-statement = \"none\"\n";
+
+    #[test]
+    fn typed_value_equal_to_the_default_still_beats_the_file() {
+        let a = merged(
+            &[
+                "--threads", "2",
+                "--max-size-gb", "1024",
+                "--min-size-gb", "0",
+                "--index-type", "btree",
+                "--maintenance-work-mem-gb", "1",
+                "--max-parallel-maintenance-workers", "2",
+                "--maintenance-io-concurrency", "10",
+                "--lock-timeout-seconds", "0",
+                "--log-file", "reindexer.log",
+                "--log-format", "text",
+                "--sslmode", "disable",
+                "--log-statement", "all",
+            ],
+            NON_DEFAULT_VALUES,
+        );
+        assert_eq!((a.threads, a.max_size_gb, a.min_size_gb), (2, 1024, 0));
+        assert_eq!(a.index_type, IndexFilterType::Btree);
+        assert_eq!((a.maintenance_work_mem_gb, a.max_parallel_maintenance_workers), (1, 2));
+        assert_eq!((a.maintenance_io_concurrency, a.lock_timeout_seconds), (10, 0));
+        assert_eq!(a.log_file, "reindexer.log");
+        assert_eq!(a.log_format, LogFormat::Text);
+        assert_eq!(a.sslmode, SslMode::Disable);
+        assert_eq!(a.log_statement, LogStatement::All);
+    }
+
+    #[test]
+    fn file_values_apply_when_nothing_is_typed() {
+        let a = merged(&[], &format!("{NON_DEFAULT_VALUES}dry-run = true\nconcurrently = false\n"));
+        assert_eq!((a.threads, a.max_size_gb, a.min_size_gb), (8, 5, 3));
+        assert_eq!(a.index_type, IndexFilterType::All);
+        assert_eq!((a.maintenance_work_mem_gb, a.max_parallel_maintenance_workers), (4, 4));
+        assert_eq!((a.maintenance_io_concurrency, a.lock_timeout_seconds), (20, 30));
+        assert_eq!(a.log_file, "file.log");
+        assert_eq!(a.log_format, LogFormat::Json);
+        assert_eq!(a.sslmode, SslMode::Require);
+        assert_eq!(a.log_statement, LogStatement::None);
+        assert!(a.dry_run);
+        assert!(!a.concurrently);
+    }
+
+    #[test]
+    fn concurrently_can_be_turned_off_on_the_command_line() {
+        assert!(merged(&[], "").concurrently);
+        assert!(merged(&["--concurrently"], "").concurrently);
+        assert!(!merged(&["--concurrently", "false"], "").concurrently);
+        assert!(!merged(&["--concurrently=false"], "concurrently = true").concurrently);
+        assert!(merged(&["--concurrently", "true"], "concurrently = false").concurrently);
     }
 }
