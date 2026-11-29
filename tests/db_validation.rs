@@ -2187,3 +2187,56 @@ async fn test_order_by_size_is_honoured_when_processing() -> Result<()> {
     drop_test_schema(&client, schema).await?;
     Ok(())
 }
+
+/// Index names a real run actually rebuilt, in order
+fn rebuilt(log: &str, schema: &str) -> Vec<String> {
+    let marker = format!("Reindexed {schema}.");
+    log.lines()
+        .filter_map(|l| l.split(&marker).nth(1))
+        .filter_map(|rest| rest.split_whitespace().next().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_dry_run_applies_the_bloat_filter_like_a_real_run() -> Result<()> {
+    let client = create_test_connection().await?;
+    ensure_tool_tables(&client).await?;
+    let schema = "dry_bloat";
+    drop_test_schema(&client, schema).await?;
+    // idx_t: 90% deleted. idx_healthy: fresh. idx_tiny: one page, so bloat is unknown.
+    create_index_for_bloat(&client, schema, "idx_t", 100_000, true).await?;
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {schema}.healthy AS SELECT g AS id FROM generate_series(1, 100000) g;
+             CREATE INDEX idx_healthy ON {schema}.healthy (id);
+             CREATE TABLE {schema}.tiny (id int);
+             CREATE INDEX idx_tiny ON {schema}.tiny (id);
+             ANALYZE {schema}.healthy;"
+        ))
+        .await?;
+    let logbook_sql = "SELECT count(*) FROM reindexer.reindex_logbook WHERE schema_name = $1";
+    let oid_before = index_oid(&client, schema, "t").await?;
+    let logbook_before: i64 = client.query_one(logbook_sql, &[&schema]).await?.get(0);
+
+    let preview = run_reindexer(schema, &["--dry-run", "--reindex-only-bloated", "30"]).await?;
+    let oid_after_preview = index_oid(&client, schema, "t").await?;
+    let logbook_after_preview: i64 = client.query_one(logbook_sql, &[&schema]).await?.get(0);
+    let unfiltered = run_reindexer(schema, &["--dry-run"]).await?;
+    let nothing = run_reindexer(schema, &["--dry-run", "--reindex-only-bloated", "100"]).await?;
+    let real = run_reindexer(schema, &["--reindex-only-bloated", "30"]).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(preview.code, Some(0), "{}", preview.log);
+    assert_eq!(previewed(&preview.log), ["idx_t"], "{}", preview.log);
+    assert_eq!(rebuilt(&real.log, schema), previewed(&preview.log), "{}", real.log);
+    assert!(preview.log.contains(&format!("a real run would skip {schema}.idx_healthy")), "{}", preview.log);
+    assert!(preview.log.contains(&format!("Cannot estimate bloat, a real run would skip {schema}.idx_tiny")), "{}", preview.log);
+    assert!(preview.log.contains("1 of 3 indexes qualify, 1 below the threshold, 1 cannot be estimated"), "{}", preview.log);
+    assert_eq!(previewed(&unfiltered.log).len(), 3, "without the filter all are listed: {}", unfiltered.log);
+    assert!(previewed(&nothing.log).is_empty() && nothing.code == Some(0), "{}", nothing.log);
+    assert!(nothing.log.contains("Total indexes to reindex: 0"), "{}", nothing.log);
+    assert_eq!(oid_before, oid_after_preview, "a dry run must not rebuild");
+    assert_eq!(logbook_before, logbook_after_preview, "a dry run must not write logbook rows");
+    Ok(())
+}

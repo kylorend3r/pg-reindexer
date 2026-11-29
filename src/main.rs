@@ -1388,6 +1388,14 @@ async fn process_database(
         // Preview exactly what a real run would process: same exclusion and _ccnew filter,
         // without writing the "excluded" rows to the logbook
         let preview = pg_reindexer::index_operations::filter_indexes(indexes, &excluded_indexes, &logger_arc);
+        let preview = match args.reindex_only_bloated {
+            Some(threshold) => {
+                pg_reindexer::index_operations::preview_bloat_filter(&client, preview, threshold, &logger_arc)
+                    .await
+                    .context("Failed to apply the bloat filter for the dry run")?
+            }
+            None => preview,
+        };
         logger_arc.log_dry_run(&preview, args.concurrently, args.tablespace.as_deref(), args.comment);
         dry_run_long_transaction_report(&client, &args, &logger_arc).await;
         return Ok(());

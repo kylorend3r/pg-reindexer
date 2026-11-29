@@ -522,6 +522,86 @@ pub async fn get_index_bloat_ratio(
     Ok(rows.first().and_then(|row| row.get::<_, Option<f64>>(0)))
 }
 
+/// The `--reindex-only-bloated` decision, shared by real runs and `--dry-run` so they cannot
+/// disagree. `None` means the index qualifies; otherwise the log level and message explaining the
+/// skip, with `action` naming what happens ("skipping reindexing", or what a real run would do).
+///
+/// An index whose bloat is unknown is not known to be bloated, so it is skipped too, with a
+/// warning that says so instead of reporting a percentage.
+pub fn bloat_skip_message(
+    bloat_percent: Option<f64>,
+    threshold: u8,
+    schema_name: &str,
+    index_name: &str,
+    action: &str,
+) -> Option<(logging::LogLevel, String)> {
+    match bloat_percent {
+        Some(ratio) if ratio >= threshold as f64 => None,
+        Some(ratio) => Some((
+            logging::LogLevel::Info,
+            format!(
+                "Estimated index bloat ({}%) is below threshold ({}%), {} {}.{}",
+                ratio, threshold, action, schema_name, index_name
+            ),
+        )),
+        None => Some((
+            logging::LogLevel::Warning,
+            format!(
+                "Cannot estimate bloat, {} {}.{} (the estimate needs a B-tree index \
+                 larger than one page, no 'name' columns, and column statistics this role can read: \
+                 run ANALYZE on the table, or run without --reindex-only-bloated)",
+                action, schema_name, index_name
+            ),
+        )),
+    }
+}
+
+/// For `--dry-run`: the indexes that pass the bloat filter right now, logging why each other
+/// one would be skipped. Read-only; nothing is written to the logbook.
+pub async fn preview_bloat_filter(
+    client: &tokio_postgres::Client,
+    indexes: Vec<IndexInfo>,
+    threshold: u8,
+    logger: &logging::Logger,
+) -> Result<Vec<IndexInfo>> {
+    let total = indexes.len();
+    let mut selected = Vec::new();
+    let (mut below, mut unknown) = (0usize, 0usize);
+    for index in indexes {
+        let bloat = get_index_bloat_ratio(client, &index.schema_name, &index.index_name).await?;
+        match bloat_skip_message(
+            bloat,
+            threshold,
+            &index.schema_name,
+            &index.index_name,
+            "a real run would skip",
+        ) {
+            None => selected.push(index),
+            Some((level, message)) => {
+                if bloat.is_some() {
+                    below += 1;
+                } else {
+                    unknown += 1;
+                }
+                logger.log(level, &message);
+            }
+        }
+    }
+    logger.log(
+        logging::LogLevel::Info,
+        &format!(
+            "Bloat filter (threshold {}%): {} of {} indexes qualify, {} below the threshold, \
+             {} cannot be estimated. Based on current statistics; a later run may differ.",
+            threshold,
+            selected.len(),
+            total,
+            below,
+            unknown
+        ),
+    );
+    Ok(selected)
+}
+
 /// Check if an error is retryable based on error message patterns
 /// Returns a tuple: (is_retryable, is_connection_error)
 /// - is_retryable: true if the error should be retried
@@ -1068,27 +1148,13 @@ pub async fn reindex_index_with_memory_table(
     if let Some(threshold) = bloat_threshold {
         let bloat_ratio =
             get_index_bloat_ratio(&client, &index_info.schema_name, &index_info.index_name).await?;
-        // An index whose bloat is unknown is not known to be bloated, so it is skipped too,
-        // with a warning that says so instead of reporting a percentage.
-        let skip_reason = match bloat_ratio {
-            Some(ratio) if ratio >= threshold as f64 => None,
-            Some(ratio) => Some((
-                logging::LogLevel::Info,
-                format!(
-                    "Estimated index bloat ({}%) is below threshold ({}%), skipping reindexing {}.{}",
-                    ratio, threshold, index_info.schema_name, index_info.index_name
-                ),
-            )),
-            None => Some((
-                logging::LogLevel::Warning,
-                format!(
-                    "Cannot estimate bloat, skipping reindexing {}.{} (the estimate needs a B-tree index \
-                     larger than one page, no 'name' columns, and column statistics this role can read: \
-                     run ANALYZE on the table, or run without --reindex-only-bloated)",
-                    index_info.schema_name, index_info.index_name
-                ),
-            )),
-        };
+        let skip_reason = bloat_skip_message(
+            bloat_ratio,
+            threshold,
+            &index_info.schema_name,
+            &index_info.index_name,
+            "skipping reindexing",
+        );
         if let Some((level, message)) = skip_reason {
             logger.log(level, &message);
             // Save skipped record to logbook
@@ -1652,5 +1718,33 @@ mod tests {
             result,
             "COMMENT ON INDEX \"schema\".\"index\" IS 'It''s ''Reindexed'''"
         );
+    }
+}
+
+#[cfg(test)]
+mod bloat_filter_tests {
+    use super::*;
+
+    fn decide(bloat: Option<f64>, threshold: u8) -> Option<String> {
+        bloat_skip_message(bloat, threshold, "s", "i", "skipping reindexing").map(|(_, m)| m)
+    }
+
+    #[test]
+    fn at_or_above_the_threshold_qualifies() {
+        assert_eq!(decide(Some(30.0), 30), None);
+        assert_eq!(decide(Some(90.5), 30), None);
+        assert_eq!(decide(Some(0.0), 0), None);
+    }
+
+    #[test]
+    fn below_the_threshold_is_skipped_with_both_numbers() {
+        let message = decide(Some(29.99), 30).unwrap();
+        assert!(message.contains("(29.99%)") && message.contains("(30%)") && message.ends_with("s.i"), "{message}");
+    }
+
+    #[test]
+    fn unknown_bloat_is_skipped_even_at_threshold_zero() {
+        let message = decide(None, 0).unwrap();
+        assert!(message.starts_with("Cannot estimate bloat"), "{message}");
     }
 }
