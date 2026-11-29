@@ -393,6 +393,56 @@ impl<'a> ResumeManager<'a> {
         }
     }
 
+    /// The indexes a run would work on, determined with read-only queries (for `--dry-run`).
+    ///
+    /// Mirrors `initialize_session` followed by `load_or_discover_indexes` without clearing,
+    /// inserting or updating any row: a preview must leave saved resume progress untouched.
+    pub async fn preview_indexes<F, Fut>(
+        &self,
+        resume: bool,
+        schema_names: &[String],
+        table_name: Option<&str>,
+        discover_indexes: F,
+    ) -> Result<Vec<IndexInfo>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<IndexInfo>>>,
+    {
+        if !resume {
+            return discover_indexes().await;
+        }
+        // The state table does not exist before the first real run; that means no saved progress
+        let state_table_exists: bool = self
+            .client
+            .query_one("SELECT to_regclass('reindexer.reindex_state') IS NOT NULL", &[])
+            .await
+            .context("Failed to check for the reindex state table")?
+            .get(0);
+        if !state_table_exists {
+            return discover_indexes().await;
+        }
+        if has_pending_indexes(&self.client, None).await? {
+            return load_pending_indexes_for_schemas(&self.client, schema_names, table_name).await;
+        }
+        // Nothing pending: a real run starts a new session from discovery, leaving out
+        // indexes already recorded as completed or skipped
+        let finished: std::collections::HashSet<(String, String)> = self
+            .client
+            .query(
+                "SELECT schema_name::text, index_name::text FROM reindexer.reindex_state
+                 WHERE state IN ('completed', 'skipped')",
+                &[],
+            )
+            .await
+            .context("Failed to read finished indexes from the state table")?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        let mut indexes = discover_indexes().await?;
+        indexes.retain(|i| !finished.contains(&(i.schema_name.clone(), i.index_name.clone())));
+        Ok(indexes)
+    }
+
     /// Load indexes based on resume mode
     /// 
     /// # Arguments
