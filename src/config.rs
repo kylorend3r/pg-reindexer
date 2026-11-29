@@ -88,6 +88,9 @@ pub const CONFIG_FILE_KEYS: &[&str] = &[
     "pacing-ms",
     "log-statement",
     "tablespace",
+    "max-transaction-age-seconds",
+    "long-transaction-action",
+    "long-transaction-wait-secs",
 ];
 
 /// A top-level key in a configuration file that no known setting uses.
@@ -194,3 +197,8 @@ mod tests {
         assert!(find_unknown_config_keys("not = [valid", CONFIG_FILE_KEYS).is_empty());
     }
 }
+
+/// Default for `--max-transaction-age-seconds`: transactions open longer than this are long-running
+pub const DEFAULT_MAX_TRANSACTION_AGE_SECS: u64 = 1800;
+/// Default for `--long-transaction-wait-secs`: how long `wait` keeps waiting before giving up
+pub const DEFAULT_LONG_TRANSACTION_WAIT_SECS: u64 = 60;

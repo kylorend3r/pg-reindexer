@@ -491,3 +491,71 @@ mod tests {
         assert_eq!(LogStatement::Mod.to_string(), "mod");
     }
 }
+
+/// What to do when a long-running transaction is found before an index is reindexed
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LongTransactionAction {
+    /// Log a warning naming the sessions and carry on
+    Warn,
+    /// Pause new work until the transaction ends; give up after the wait limit
+    #[default]
+    Wait,
+    /// Stop the run: remaining indexes are marked skipped and the run exits with an error
+    Abort,
+}
+
+impl std::fmt::Display for LongTransactionAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LongTransactionAction::Warn => "warn",
+            LongTransactionAction::Wait => "wait",
+            LongTransactionAction::Abort => "abort",
+        })
+    }
+}
+
+impl std::str::FromStr for LongTransactionAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "warn" => Ok(LongTransactionAction::Warn),
+            "wait" => Ok(LongTransactionAction::Wait),
+            "abort" => Ok(LongTransactionAction::Abort),
+            _ => Err(format!(
+                "Invalid long-transaction-action '{}'. Must be one of: warn, wait, abort",
+                s
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod long_transaction_action_tests {
+    use super::*;
+
+    #[test]
+    fn parses_known_values_case_insensitively() {
+        assert_eq!("warn".parse::<LongTransactionAction>(), Ok(LongTransactionAction::Warn));
+        assert_eq!("WAIT".parse::<LongTransactionAction>(), Ok(LongTransactionAction::Wait));
+        assert_eq!("Abort".parse::<LongTransactionAction>(), Ok(LongTransactionAction::Abort));
+    }
+
+    #[test]
+    fn rejects_unknown_values() {
+        let err = "stop".parse::<LongTransactionAction>().unwrap_err();
+        assert!(err.contains("warn, wait, abort"), "{err}");
+    }
+
+    #[test]
+    fn display_round_trips() {
+        for a in [LongTransactionAction::Warn, LongTransactionAction::Wait, LongTransactionAction::Abort] {
+            assert_eq!(a.to_string().parse::<LongTransactionAction>(), Ok(a));
+        }
+    }
+
+    #[test]
+    fn default_is_wait() {
+        assert_eq!(LongTransactionAction::default(), LongTransactionAction::Wait);
+    }
+}

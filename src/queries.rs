@@ -8,6 +8,59 @@ pub const GET_ACTIVE_VACUUM: &str = r#"
     AND pid != pg_backend_pid();
 "#;
 
+/// Long-running client sessions that can stall REINDEX CONCURRENTLY in this database.
+/// Parameter $1: minimum transaction age in seconds. Only sessions holding a snapshot or a
+/// relation lock are returned: an open transaction with just an XID cannot stall a rebuild.
+/// Query text is deliberately not selected (never logged).
+pub const GET_LONG_RUNNING_SESSIONS: &str = r#"
+    SELECT
+        a.pid,
+        a.usename::text,
+        a.application_name,
+        COALESCE(host(a.client_addr), '') AS client_addr,
+        COALESCE(a.state, '') AS state,
+        EXTRACT(EPOCH FROM (now() - a.xact_start))::bigint AS age_secs
+    FROM pg_stat_activity a
+    WHERE a.datname = current_database()
+      AND a.backend_type = 'client backend'
+      AND a.pid <> pg_backend_pid()
+      AND a.application_name <> 'reindexer'
+      AND a.xact_start IS NOT NULL
+      AND now() - a.xact_start > ($1::bigint * interval '1 second')
+      AND (
+            a.backend_xmin IS NOT NULL
+         OR EXISTS (
+              SELECT 1 FROM pg_locks l
+              WHERE l.pid = a.pid
+                AND l.locktype = 'relation'
+                AND l.database = a.datid
+            )
+          )
+    ORDER BY a.xact_start
+"#;
+
+/// Prepared transactions in this database older than $1 seconds. They keep their locks until
+/// someone runs COMMIT PREPARED or ROLLBACK PREPARED; the tool never resolves them.
+pub const GET_LONG_PREPARED_TRANSACTIONS: &str = r#"
+    SELECT
+        gid,
+        owner,
+        EXTRACT(EPOCH FROM (now() - prepared))::bigint AS age_secs
+    FROM pg_prepared_xacts
+    WHERE database = current_database()
+      AND now() - prepared > ($1::bigint * interval '1 second')
+    ORDER BY prepared
+"#;
+
+/// True when the current role can see every session in pg_stat_activity
+/// (superuser, or member of pg_read_all_stats or pg_monitor).
+pub const CHECK_CAN_SEE_ALL_ACTIVITY: &str = r#"
+    SELECT
+        COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false)
+        OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')
+        OR pg_has_role(current_user, 'pg_monitor', 'MEMBER')
+"#;
+
 /// ANALYZE with SKIP_LOCKED — PostgreSQL 14+
 pub const ANALYZE_TABLE_SKIP_LOCKED: &str = r#"ANALYZE (SKIP_LOCKED) "{}"."{}" "#;
 

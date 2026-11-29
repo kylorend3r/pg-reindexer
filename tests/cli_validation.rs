@@ -1986,3 +1986,84 @@ fn plan_config_accepts_keys_shared_with_main_run() {
         .assert()
         .stderr(predicate::str::contains("Unknown key").not());
 }
+
+// ---------------------------------------------------------------------------
+// Long-running transaction check: flags, values and TOML keys (no DB needed)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_help_lists_long_transaction_flags() {
+    get_cmd()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--max-transaction-age-seconds"))
+        .stdout(predicate::str::contains("--long-transaction-action"))
+        .stdout(predicate::str::contains("--long-transaction-wait-secs"));
+}
+
+#[test]
+fn test_invalid_long_transaction_action_is_rejected() {
+    get_cmd()
+        .args(["--schema", "public", "--long-transaction-action", "stop"])
+        .env_clear()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("long-transaction-action").or(predicate::str::contains("warn, wait, abort")));
+}
+
+#[test]
+fn test_negative_transaction_age_is_rejected() {
+    get_cmd()
+        .args(["--schema", "public", "--max-transaction-age-seconds=-5"])
+        .env_clear()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("max-transaction-age-seconds"));
+}
+
+#[test]
+fn test_long_transaction_toml_keys_are_accepted() {
+    let config = write_config(
+        "max-transaction-age-seconds = 0\nlong-transaction-action = \"warn\"\nlong-transaction-wait-secs = 5\n",
+    );
+    let log_dir = tempfile::TempDir::new().unwrap();
+    get_cmd()
+        .arg("--config")
+        .arg(config.path())
+        .arg("--log-file")
+        .arg(log_dir.path().join("keys.log"))
+        .arg("--silence-mode")
+        .arg("--schema")
+        .arg("public")
+        .arg("--dry-run")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Unknown key").not());
+}
+
+#[test]
+fn test_invalid_long_transaction_action_in_toml_is_reported() {
+    let config = write_config("long-transaction-action = \"stop\"\n");
+    let log_dir = tempfile::TempDir::new().unwrap();
+    get_cmd()
+        .arg("--config")
+        .arg(config.path())
+        .arg("--log-file")
+        .arg(log_dir.path().join("bad_action.log"))
+        .arg("--silence-mode")
+        .arg("--schema")
+        .arg("public")
+        .arg("--dry-run")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("1")
+        .env_clear()
+        .assert()
+        .stderr(predicate::str::contains("Invalid long-transaction-action 'stop'"));
+}
