@@ -1,4 +1,4 @@
--- Test SQL script for PostgreSQL Reindexer
+-- Test SQL script for PostgreSQL Reindexer (load with psql: it uses \gexec)
 -- This script creates multiple schemas with tables containing various types of indexes
 -- Run this script to set up test data for the reindexer tool
 
@@ -7,7 +7,9 @@
 -- ============================================================================
 -- Create a test tablespace in /tmp for testing purposes
 -- Note: In production, use a real disk path. /tmp works for testing only.
-CREATE TABLESPACE IF NOT EXISTS reindexer_test_space LOCATION '/tmp/pg_reindexer_test_space';
+-- CREATE TABLESPACE has no IF NOT EXISTS, so psql runs the statement only when needed.
+SELECT $$CREATE TABLESPACE reindexer_test_space LOCATION '/tmp/pg_reindexer_test_space'$$
+WHERE NOT EXISTS (SELECT 1 FROM pg_tablespace WHERE spcname = 'reindexer_test_space') \gexec
 
 -- ============================================================================
 -- Schema 1: ecommerce
@@ -124,7 +126,7 @@ CREATE INDEX IF NOT EXISTS idx_page_views_user_timestamp ON analytics.page_views
 
 -- Partial index (recent views only)
 CREATE INDEX IF NOT EXISTS idx_page_views_recent ON analytics.page_views(view_timestamp) 
-    WHERE view_timestamp > CURRENT_TIMESTAMP - INTERVAL '30 days';
+    WHERE view_timestamp > '2024-01-01';
 
 -- Expression index (extract date from timestamp)
 CREATE INDEX IF NOT EXISTS idx_page_views_date ON analytics.page_views(DATE(view_timestamp));
@@ -243,7 +245,7 @@ CREATE INDEX IF NOT EXISTS idx_movements_stock_date ON inventory.movements(stock
 
 -- Partial index (recent movements)
 CREATE INDEX IF NOT EXISTS idx_movements_recent ON inventory.movements(movement_date) 
-    WHERE movement_date > CURRENT_TIMESTAMP - INTERVAL '90 days';
+    WHERE movement_date > '2024-01-01';
 
 -- ============================================================================
 -- Schema 4: reporting
@@ -271,7 +273,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_sales_date_product_unique ON reporti
 
 -- Partial index (recent reports)
 CREATE INDEX IF NOT EXISTS idx_daily_sales_recent ON reporting.daily_sales(report_date) 
-    WHERE report_date > CURRENT_DATE - INTERVAL '365 days';
+    WHERE report_date > '2024-01-01';
 
 -- Table: monthly_summaries
 CREATE TABLE IF NOT EXISTS reporting.monthly_summaries (
@@ -329,7 +331,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_new_values_gin ON audit.audit_log USING GIN
 
 -- Partial index (recent audit logs)
 CREATE INDEX IF NOT EXISTS idx_audit_recent ON audit.audit_log(changed_at) 
-    WHERE changed_at > CURRENT_TIMESTAMP - INTERVAL '180 days';
+    WHERE changed_at > '2024-01-01';
 
 -- Table: user_activity
 CREATE TABLE IF NOT EXISTS audit.user_activity (
@@ -356,7 +358,7 @@ CREATE INDEX IF NOT EXISTS idx_activity_details_gin ON audit.user_activity USING
 
 -- Partial index (recent activity)
 CREATE INDEX IF NOT EXISTS idx_activity_recent ON audit.user_activity(activity_timestamp) 
-    WHERE activity_timestamp > CURRENT_TIMESTAMP - INTERVAL '90 days';
+    WHERE activity_timestamp > '2024-01-01';
 
 -- ============================================================================
 -- Public Schema: Core application tables
@@ -592,7 +594,7 @@ CREATE INDEX IF NOT EXISTS idx_transaction_log_failed ON public.transaction_log(
 CREATE INDEX IF NOT EXISTS idx_transaction_log_slow_queries ON public.transaction_log(log_timestamp, processing_time_ms) 
     WHERE processing_time_ms > 1000;
 CREATE INDEX IF NOT EXISTS idx_transaction_log_recent ON public.transaction_log(log_timestamp, transaction_type) 
-    WHERE log_timestamp > CURRENT_TIMESTAMP - INTERVAL '7 days';
+    WHERE log_timestamp > '2024-01-01';
 CREATE INDEX IF NOT EXISTS idx_transaction_log_specific_actions ON public.transaction_log(log_timestamp, entity_type) 
     WHERE action IN ('create', 'update', 'delete');
 
@@ -664,7 +666,7 @@ CREATE INDEX IF NOT EXISTS idx_event_stream_unprocessed ON public.event_stream(e
 CREATE INDEX IF NOT EXISTS idx_event_stream_failed ON public.event_stream(event_timestamp, error_details) 
     WHERE processing_attempts > 3;
 CREATE INDEX IF NOT EXISTS idx_event_stream_recent ON public.event_stream(event_timestamp, event_name) 
-    WHERE event_timestamp > CURRENT_TIMESTAMP - INTERVAL '24 hours';
+    WHERE event_timestamp > '2024-01-01';
 
 -- Expression indexes
 CREATE INDEX IF NOT EXISTS idx_event_stream_date ON public.event_stream(DATE(event_timestamp));
@@ -831,13 +833,15 @@ ON CONFLICT DO NOTHING;
 -- Populate movements table (1000 movements)
 INSERT INTO inventory.movements (stock_id, movement_type, quantity, movement_date, reference_number, notes)
 SELECT 
-    floor(random() * 500 + 1),
+    -- an existing stock item: conflicts leave gaps in stock_id
+    stock.ids[floor(random() * cardinality(stock.ids) + 1)::int],
     (ARRAY['in', 'out', 'transfer', 'adjustment', 'return'])[floor(random() * 5 + 1)],
     floor(random() * 100 + 1),
     CURRENT_TIMESTAMP - (random() * INTERVAL '90 days'),
     'REF-' || LPAD(floor(random() * 100000)::text, 6, '0'),
     'Movement note for reference ' || floor(random() * 1000)
-FROM generate_series(1, 1000)
+FROM (SELECT array_agg(stock_id) AS ids FROM inventory.stock_items) AS stock,
+     generate_series(1, 1000)
 ON CONFLICT DO NOTHING;
 
 -- ============================================================================
@@ -928,7 +932,7 @@ SELECT
     floor(random() * 100 + 1),
     floor(random() * 5 + 1),
     'Review title ' || generate_series,
-    'This is a review text for product ' || floor(random() * 200 + 1) || '. ' || repeat('Lorem ipsum dolor sit amet. ', floor(random() * 5 + 1)),
+    'This is a review text for product ' || floor(random() * 200 + 1) || '. ' || repeat('Lorem ipsum dolor sit amet. ', floor(random() * 5 + 1)::int),
     random() < 0.6,
     random() < 0.8,
     floor(random() * 50),
