@@ -6,7 +6,7 @@
 
 use crate::config::MAX_BLOAT_THRESHOLD_PERCENTAGE;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -208,18 +208,18 @@ impl PlanFile {
         Ok(())
     }
 
-    pub fn generated_at(&self) -> Result<DateTime<Utc>> {
-        DateTime::parse_from_rfc3339(&self.generated_at)
-            .map(|t| t.with_timezone(&Utc))
+    pub fn generated_at(&self) -> Result<Timestamp> {
+        self.generated_at
+            .parse::<Timestamp>()
             .with_context(|| format!("generated_at is not an RFC 3339 timestamp: '{}'", self.generated_at))
     }
 
     /// Rejects a plan older than `max_age_hours`. 0 turns the limit off.
-    pub fn check_age(&self, now: DateTime<Utc>, max_age_hours: u64) -> Result<()> {
+    pub fn check_age(&self, now: Timestamp, max_age_hours: u64) -> Result<()> {
         if max_age_hours == 0 {
             return Ok(());
         }
-        let age_secs = (now - self.generated_at()?).num_seconds();
+        let age_secs = now.duration_since(self.generated_at()?).as_secs();
         if age_secs < -MAX_CLOCK_SKEW_SECS {
             anyhow::bail!(
                 "The plan is dated in the future ({}). Check the clocks of both machines.",
@@ -469,7 +469,7 @@ pub(crate) mod tests {
     fn age_limit_boundaries() {
         let plan = two_items();
         let made = plan.generated_at().unwrap();
-        let at = |secs: i64| made + chrono::Duration::seconds(secs);
+        let at = |secs: i64| made + jiff::SignedDuration::from_secs(secs);
         assert!(plan.check_age(at(0), 168).is_ok());
         assert!(plan.check_age(at(168 * 3600), 168).is_ok(), "exactly the limit is allowed");
         assert!(plan.check_age(at(168 * 3600 + 1), 168).is_err());

@@ -152,8 +152,8 @@ impl Logger {
     }
 
     fn get_timestamp(&self) -> String {
-        chrono::Utc::now()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
+        jiff::Timestamp::now()
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
             .to_string()
     }
 

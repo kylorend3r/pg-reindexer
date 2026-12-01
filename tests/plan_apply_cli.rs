@@ -5,7 +5,7 @@
 //! was rejected before any connection.
 
 use assert_cmd::Command;
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use pg_reindexer::plan_file::{PlanFile, PlanItem, PlanSelection, PlanSource};
 use predicates::prelude::*;
 use predicates::str::contains;
@@ -50,11 +50,11 @@ impl Workspace {
     }
 }
 
-fn plan_made(age: Duration) -> PlanFile {
+fn plan_made(age: SignedDuration) -> PlanFile {
     let mut plan = PlanFile {
         format_version: 1,
         plan_id: "0b6f6c1e-4f4b-4a53-9d5e-3c1f0c9b7a11".into(),
-        generated_at: (Utc::now() - age).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        generated_at: (Timestamp::now() - age).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         tool_version: env!("CARGO_PKG_VERSION").into(),
         source: PlanSource {
             database: "payments".into(),
@@ -92,7 +92,7 @@ fn plan_made(age: Duration) -> PlanFile {
 }
 
 fn fresh_plan() -> PlanFile {
-    plan_made(Duration::minutes(1))
+    plan_made(SignedDuration::from_mins(1))
 }
 
 /// Fails with `message`, without having tried to connect
@@ -195,7 +195,7 @@ fn tampered_checksum_is_rejected_offline_unless_allowed() {
 #[test]
 fn expired_plan_is_rejected_offline() {
     let ws = Workspace::new();
-    let path = ws.write_plan(&plan_made(Duration::hours(169)));
+    let path = ws.write_plan(&plan_made(SignedDuration::from_hours(169)));
     rejected_offline(ws.apply(&path, &[]), "too old");
     ws.apply(&path, &["--max-plan-age-hours", "200"]).stdout(contains("Creating connection"));
     ws.apply(&path, &["--max-plan-age-hours", "0"])
@@ -206,7 +206,7 @@ fn expired_plan_is_rejected_offline() {
 #[test]
 fn plan_age_limit_from_the_config_file_and_the_command_line() {
     let ws = Workspace::new();
-    let path = ws.write_plan(&plan_made(Duration::hours(10)));
+    let path = ws.write_plan(&plan_made(SignedDuration::from_hours(10)));
     let strict = ws.write("strict.toml", "max-plan-age-hours = 5\n");
     rejected_offline(ws.apply(&path, &["--config", &strict]), "limit 5 hours");
     // Typed on the command line wins, even when it equals the default
