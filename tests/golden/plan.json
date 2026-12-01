@@ -1,0 +1,26 @@
+[
+  {
+    "rank": 1,
+    "schema_name": "s",
+    "table_name": "a",
+    "index_name": "x,y",
+    "index_type": "btree",
+    "size_bytes": 8192,
+    "size_pretty": "x",
+    "scan_count": 0,
+    "last_scan": null,
+    "estimated_bloat_percent": 38.456
+  },
+  {
+    "rank": 2,
+    "schema_name": "s",
+    "table_name": "b",
+    "index_name": "plain",
+    "index_type": "btree",
+    "size_bytes": 16384,
+    "size_pretty": "x",
+    "scan_count": 0,
+    "last_scan": "2026-11-29T09:00:00Z",
+    "estimated_bloat_percent": null
+  }
+]

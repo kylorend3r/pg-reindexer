@@ -37,6 +37,10 @@ pub enum ReindexStatus {
     BelowBloatThreshold,
     Skipped,
     Excluded,
+    /// `apply`: the index no longer matches the plan
+    SkippedPlanDrift,
+    /// `apply`: the run accepted a plan file that no longer matches its checksum
+    PlanOverride,
     ValidationFailed,
     Failed,
     Success,
@@ -49,6 +53,8 @@ impl std::fmt::Display for ReindexStatus {
             ReindexStatus::BelowBloatThreshold => write!(f, "below_bloat_threshold"),
             ReindexStatus::Skipped => write!(f, "skipped"),
             ReindexStatus::Excluded => write!(f, "excluded"),
+            ReindexStatus::SkippedPlanDrift => write!(f, "skipped_plan_drift"),
+            ReindexStatus::PlanOverride => write!(f, "plan_override"),
             ReindexStatus::ValidationFailed => write!(f, "validation_failed"),
             ReindexStatus::Failed => write!(f, "failed"),
             ReindexStatus::Success => write!(f, "success"),
@@ -267,17 +273,19 @@ impl IndexMemoryTable {
     }
 
     pub fn add_index(&mut self, index_info: IndexInfo) {
-        let key = format!("{}.{}", index_info.schema_name, index_info.index_name);
+        let key = self.get_index_key(&index_info.schema_name, &index_info.index_name);
         let entry = IndexEntry::new(index_info, self.indexes.len());
         self.indexes.insert(key, entry);
     }
 
+    // NUL cannot occur in a PostgreSQL name, while a dot can: "a.b" + "c" must not collide
+    // with "a" + "b.c"
     pub fn get_index_key(&self, schema_name: &str, index_name: &str) -> String {
-        format!("{}.{}", schema_name, index_name)
+        format!("{}\0{}", schema_name, index_name)
     }
 
     pub fn get_table_key(&self, schema_name: &str, table_name: &str) -> String {
-        format!("{}.{}", schema_name, table_name)
+        format!("{}\0{}", schema_name, table_name)
     }
 
     pub fn lock_table(&mut self, schema_name: &str, table_name: &str, worker_id: usize) -> bool {
@@ -389,6 +397,17 @@ pub enum SortBy {
     Age,
 }
 
+impl std::fmt::Display for SortBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SortBy::Bloat => "bloat",
+            SortBy::Size => "size",
+            SortBy::ScanFrequency => "scan-frequency",
+            SortBy::Age => "age",
+        })
+    }
+}
+
 impl std::str::FromStr for SortBy {
     type Err = String;
 
@@ -412,6 +431,8 @@ pub enum PlanOutputFormat {
     #[default]
     Json,
     Csv,
+    /// A plan file for `apply`
+    Plan,
 }
 
 impl std::str::FromStr for PlanOutputFormat {
@@ -421,8 +442,9 @@ impl std::str::FromStr for PlanOutputFormat {
         match s.to_lowercase().as_str() {
             "json" => Ok(PlanOutputFormat::Json),
             "csv" => Ok(PlanOutputFormat::Csv),
+            "plan" => Ok(PlanOutputFormat::Plan),
             other => Err(format!(
-                "Invalid output format '{}'. Valid: json, csv",
+                "Invalid output format '{}'. Valid: json, csv, plan",
                 other
             )),
         }

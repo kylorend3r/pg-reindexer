@@ -2240,3 +2240,811 @@ async fn test_dry_run_applies_the_bloat_filter_like_a_real_run() -> Result<()> {
     assert_eq!(logbook_before, logbook_after_preview, "a dry run must not write logbook rows");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_run_longer_than_the_shutdown_timeout_finishes() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "long_run";
+    create_sized_indexes(&client, schema, &[100, 100, 100, 100]).await?;
+
+    // Four acquisitions paced 9s apart keep the run going well past the 30s shutdown timeout
+    let run = run_reindexer(schema, &["--pacing-ms", "9000"]).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    assert_eq!(rebuilt(&run.log, schema).len(), 4, "{}", run.log);
+    assert!(!run.log.contains("Cancellation detected"), "{}", run.log);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// plan --format plan  ->  apply, end to end through the binary
+// ---------------------------------------------------------------------------
+
+/// Runs the binary with `subcommand`, the test server's connection options and `extra`
+async fn run_subcommand(subcommand: &str, dbname: &str, user: &str, password: &str, extra: &[&str]) -> Result<(Option<i32>, String)> {
+    let (host, port, ..) = get_db_config();
+    let mut args: Vec<String> = [subcommand, "--host", &host, "--port", &port.to_string(), "--database", dbname, "--username", user]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let password = password.to_string();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_pg-reindexer"))
+            .args(&args)
+            .env("PG_PASSWORD", &password)
+            .output()
+    })
+    .await??;
+    Ok((
+        output.status.code(),
+        format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)),
+    ))
+}
+
+/// A directory holding one plan file and the log of the runs that use it
+struct PlanDir {
+    dir: tempfile::TempDir,
+}
+
+impl PlanDir {
+    fn new() -> Result<Self> {
+        Ok(Self { dir: tempfile::TempDir::new()? })
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).to_str().unwrap().to_string()
+    }
+
+    async fn plan(&self, schema: &str, extra: &[&str]) -> Result<pg_reindexer::plan_file::PlanFile> {
+        let (_, _, database, user, password) = get_db_config();
+        let path = self.path("plan.json");
+        let mut args = vec!["--schema", schema, "--format", "plan", "--output", &path, "--force"];
+        args.extend_from_slice(extra);
+        let (code, output) = run_subcommand("plan", &database, &user, &password, &args).await?;
+        assert_eq!(code, Some(0), "{output}");
+        pg_reindexer::plan_file::PlanFile::read(&path)
+    }
+
+    /// Writes `plan` over the plan file without updating its checksum, like a hand edit
+    fn overwrite(&self, plan: &pg_reindexer::plan_file::PlanFile) -> Result<()> {
+        std::fs::write(self.path("plan.json"), serde_json::to_string_pretty(plan)?)?;
+        Ok(())
+    }
+
+    fn apply_args(&self, extra: &[&str]) -> Vec<String> {
+        let mut args: Vec<String> = vec!["--plan".into(), self.path("plan.json"), "--log-file".into(), self.path("apply.log")];
+        if !extra.contains(&"--threads") {
+            args.extend(["--threads".into(), "1".into()]);
+        }
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args
+    }
+
+    async fn apply(&self, extra: &[&str]) -> Result<(Option<i32>, String)> {
+        let (_, _, database, user, password) = get_db_config();
+        let args = self.apply_args(extra);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_subcommand("apply", &database, &user, &password, &args).await
+    }
+
+    /// Starts apply and returns the child process
+    fn spawn_apply(&self, extra: &[&str]) -> Result<std::process::Child> {
+        let (host, port, database, user, password) = get_db_config();
+        Ok(std::process::Command::new(env!("CARGO_BIN_EXE_pg-reindexer"))
+            .args(["apply", "--host", &host, "--port", &port.to_string(), "--database", &database, "--username", &user])
+            .args(self.apply_args(extra))
+            .env("PG_PASSWORD", &password)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?)
+    }
+}
+
+fn plan_names(plan: &pg_reindexer::plan_file::PlanFile) -> Vec<String> {
+    plan.items.iter().map(|i| i.index.clone()).collect()
+}
+
+/// `(index, status)` of a plan's logbook rows, in the order they were written
+async fn plan_logbook(client: &Client, plan_id: &str) -> Result<Vec<(String, String)>> {
+    Ok(client
+        .query(
+            "SELECT index_name::text, reindex_status::text FROM reindexer.reindex_logbook
+             WHERE plan_id = $1 ORDER BY reindex_time, ctid",
+            &[&plan_id],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+}
+
+async fn plan_state(client: &Client, plan_id: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(client
+        .query("SELECT index_name::text, state::text FROM reindexer.reindex_state WHERE plan_id = $1", &[&plan_id])
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+}
+
+/// OIDs of every index of `schema`, by name; a rebuild with CONCURRENTLY changes the OID
+async fn index_oids(client: &Client, schema: &str) -> Result<std::collections::BTreeMap<String, u32>> {
+    Ok(client
+        .query(
+            "SELECT c.relname::text, c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relkind = 'i'",
+            &[&schema],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+}
+
+fn changed_oids(before: &std::collections::BTreeMap<String, u32>, after: &std::collections::BTreeMap<String, u32>) -> Vec<String> {
+    before.iter().filter(|(name, oid)| after.get(*name).is_some_and(|new| new != *oid)).map(|(n, _)| n.clone()).collect()
+}
+
+/// One schema with every kind of index; only `plain_*` may ever be planned
+async fn create_index_kinds(client: &Client, schema: &str) -> Result<()> {
+    drop_test_schema(client, schema).await?;
+    create_test_schema(client, schema).await?;
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {schema}.t (id int PRIMARY KEY, u int, a int, b text, tags int[], r int4range, p point);
+             INSERT INTO {schema}.t SELECT g, g, g % 100, 'x' || g, ARRAY[g], int4range(g * 10, g * 10 + 1), point(g, g)
+               FROM generate_series(1, 2000) g;
+             CREATE UNIQUE INDEX uniq_idx ON {schema}.t (u);
+             ALTER TABLE {schema}.t ADD CONSTRAINT uniq_con UNIQUE (a, id);
+             ALTER TABLE {schema}.t ADD CONSTRAINT excl_con EXCLUDE USING gist (r WITH &&);
+             CREATE INDEX gin_idx ON {schema}.t USING gin (tags);
+             CREATE INDEX gist_idx ON {schema}.t USING gist (p);
+             CREATE INDEX brin_idx ON {schema}.t USING brin (a);
+             CREATE INDEX hash_idx ON {schema}.t USING hash (b);
+             CREATE INDEX excl_btree ON {schema}.t (b, a);
+             ALTER TABLE {schema}.t ADD CONSTRAINT excl_btree_con EXCLUDE USING btree (id WITH =);
+             CREATE INDEX plain_simple ON {schema}.t (a);
+             CREATE INDEX plain_expression ON {schema}.t (lower(b));
+             CREATE INDEX plain_partial ON {schema}.t (b) WHERE a > 5;
+             CREATE TABLE {schema}.parts (id int, v int) PARTITION BY RANGE (id);
+             CREATE TABLE {schema}.parts_1 PARTITION OF {schema}.parts FOR VALUES FROM (0) TO (1000);
+             CREATE INDEX plain_partitioned ON {schema}.parts (v);
+             CREATE TABLE {schema}.small (id int);
+             CREATE INDEX plain_invalid ON {schema}.small (id);
+             CREATE INDEX plain_left_ccnew ON {schema}.small (id);
+             UPDATE pg_index SET indisvalid = false WHERE indexrelid = '{schema}.plain_invalid'::regclass;
+             ANALYZE {schema}.t;"
+        ))
+        .await?;
+    client
+        .batch_execute(&format!("ALTER INDEX {schema}.plain_left_ccnew RENAME TO plain_simple_ccnew"))
+        .await?;
+    Ok(())
+}
+
+const ELIGIBLE_KINDS: [&str; 5] =
+    ["excl_btree", "parts_1_v_idx", "plain_expression", "plain_partial", "plain_simple"];
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_round_trip_over_every_index_kind() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_kinds";
+    create_index_kinds(&client, schema).await?;
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &["--sort-by", "size"]).await?;
+
+    let mut planned = plan_names(&plan);
+    planned.sort();
+    assert_eq!(planned, ELIGIBLE_KINDS, "only plain, non-unique B-tree indexes");
+    let file = std::fs::read_to_string(dir.path("plan.json"))?;
+    assert!(!file.contains("REINDEX") && !file.contains("CREATE"), "no SQL in the plan file");
+
+    let before = index_oids(&client, schema).await?;
+    let (code, output) = dir.apply(&[]).await?;
+    let after = index_oids(&client, schema).await?;
+    let logbook = plan_logbook(&client, &plan.plan_id).await?;
+    let saved = plan_state(&client, &plan.plan_id).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(processed(&output, schema), plan_names(&plan), "workers follow the plan order\n{output}");
+    let expected: Vec<(String, String)> = plan_names(&plan).into_iter().map(|n| (n, "success".into())).collect();
+    assert_eq!(logbook, expected, "every logbook row carries the plan id, in plan order");
+    assert_eq!(changed_oids(&before, &after), ELIGIBLE_KINDS, "nothing else was rebuilt");
+    assert!(saved.values().all(|s| s == "completed") && saved.len() == 5, "{saved:?}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_with_several_threads_keeps_per_table_order() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_threads";
+    drop_test_schema(&client, schema).await?;
+    create_test_schema(&client, schema).await?;
+    for t in 0..4 {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {schema}.t{t} AS SELECT g AS a, g AS b, g AS c FROM generate_series(1, {}) g;
+                 CREATE INDEX i{t}_a ON {schema}.t{t} (a); CREATE INDEX i{t}_b ON {schema}.t{t} (b);
+                 CREATE INDEX i{t}_c ON {schema}.t{t} (c);",
+                1000 * (t + 1)
+            ))
+            .await?;
+    }
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &["--sort-by", "size"]).await?;
+    let (code, output) = dir.apply(&["--threads", "4"]).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(code, Some(0), "{output}");
+    let order = processed(&output, schema);
+    let mut unique = order.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!((order.len(), unique.len()), (12, 12), "each index exactly once\n{output}");
+    for table in 0..4 {
+        let of_table = |names: &[String]| -> Vec<String> {
+            names.iter().filter(|n| n.starts_with(&format!("i{table}_"))).cloned().collect()
+        };
+        assert_eq!(of_table(&order), of_table(&plan_names(&plan)), "table t{table}\n{output}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_drift_is_skipped_or_aborts() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_drift";
+    ensure_tool_tables(&client).await?;
+    create_sized_indexes(&client, schema, &[100, 200, 300, 400, 500, 600]).await?;
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &["--sort-by", "size"]).await?;
+    client
+        .batch_execute(&format!(
+            "DROP INDEX {schema}.idx_0;
+             DROP INDEX {schema}.idx_1; CREATE INDEX idx_1 ON {schema}.t1 (id DESC);
+             UPDATE pg_index SET indisvalid = false WHERE indexrelid = '{schema}.idx_2'::regclass;
+             DROP INDEX {schema}.idx_3; CREATE UNIQUE INDEX idx_3 ON {schema}.t3 (id);"
+        ))
+        .await?;
+
+    let before = index_oids(&client, schema).await?;
+    let (abort_code, abort_output) = dir.apply(&["--on-drift", "abort"]).await?;
+    let after_abort = index_oids(&client, schema).await?;
+    let logbook_after_abort = plan_logbook(&client, &plan.plan_id).await?;
+    let state_after_abort = plan_state(&client, &plan.plan_id).await?;
+
+    let (dry_code, dry_output) = dir.apply(&["--dry-run"]).await?;
+    let logbook_after_dry = plan_logbook(&client, &plan.plan_id).await?;
+    let state_after_dry = plan_state(&client, &plan.plan_id).await?;
+    let after_dry = index_oids(&client, schema).await?;
+
+    let (code, output) = dir.apply(&[]).await?;
+    let after = index_oids(&client, schema).await?;
+    let mut logbook = plan_logbook(&client, &plan.plan_id).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(abort_code, Some(1), "{abort_output}");
+    assert!(abort_output.contains("4 plan item(s) would be skipped"), "{abort_output}");
+    assert_eq!(after_abort, before, "abort rebuilds nothing");
+    assert!(logbook_after_abort.is_empty() && state_after_abort.is_empty(), "abort writes nothing");
+
+    assert_eq!(dry_code, Some(0), "{dry_output}");
+    assert!(logbook_after_dry.is_empty() && state_after_dry.is_empty(), "a dry run writes nothing");
+    assert_eq!(after_dry, before);
+
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(changed_oids(&before, &after), ["idx_4", "idx_5"], "{output}");
+    assert_eq!(previewed(&dry_output), rebuilt(&output, schema), "the preview lists what apply runs");
+    logbook.sort();
+    let expected: Vec<(String, String)> = [
+        ("idx_0", "skipped_plan_drift"),
+        ("idx_1", "skipped_plan_drift"),
+        ("idx_2", "invalid_index"),
+        ("idx_3", "skipped_plan_drift"),
+        ("idx_4", "success"),
+        ("idx_5", "success"),
+    ]
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .into();
+    assert_eq!(logbook, expected, "{output}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_never_rebuilds_ineligible_indexes_added_by_hand() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_handedit";
+    create_index_kinds(&client, schema).await?;
+    let dir = PlanDir::new()?;
+    let mut plan = dir.plan(schema, &["--exclude-indexes", "excl_btree,parts_1_v_idx,plain_expression,plain_partial"]).await?;
+    assert_eq!(plan_names(&plan), ["plain_simple"]);
+    let approved = plan.sha256.clone();
+
+    // Add every ineligible index, each with its real current definition hash
+    let forbidden = ["t_pkey", "uniq_idx", "uniq_con", "excl_con", "gin_idx", "gist_idx", "brin_idx", "hash_idx", "excl_btree_con"];
+    let wanted: Vec<(&str, &str)> = forbidden.iter().map(|name| (schema, *name)).collect();
+    let catalog = pg_reindexer::drift::fetch_catalog_indexes(&client, &wanted).await?;
+    for (offset, name) in forbidden.iter().enumerate() {
+        let current = &catalog[&(schema.to_string(), name.to_string())];
+        let mut item = plan.items[0].clone();
+        item.seq = 10 + offset as u64;
+        item.index = name.to_string();
+        item.table = current.table.clone();
+        item.indexdef_md5 = current.indexdef_md5.clone();
+        plan.items.push(item);
+    }
+    dir.overwrite(&plan)?;
+
+    let before = index_oids(&client, schema).await?;
+    let (refused_code, refused) = dir.apply(&[]).await?;
+    let (approved_code, with_approved_hash) = dir.apply(&["--allow-modified-plan", "--expect-sha256", &approved]).await?;
+    let unchanged = index_oids(&client, schema).await?;
+    let (code, output) = dir.apply(&["--allow-modified-plan"]).await?;
+    let after = index_oids(&client, schema).await?;
+    let logbook = plan_logbook(&client, &plan.plan_id).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(refused_code, Some(1), "{refused}");
+    assert!(refused.contains("Checksum mismatch"), "{refused}");
+    assert_eq!(approved_code, Some(1), "{with_approved_hash}");
+    assert!(with_approved_hash.contains("--expect-sha256 mismatch"), "{with_approved_hash}");
+    assert_eq!(unchanged, before);
+
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.contains("MODIFIED plan"), "{output}");
+    assert_eq!(changed_oids(&before, &after), ["plain_simple"], "{output}");
+    assert!(logbook.contains(&("*".to_string(), "plan_override".to_string())), "{logbook:?}");
+    for name in forbidden {
+        assert!(logbook.contains(&(name.to_string(), "skipped_plan_drift".to_string())), "{name}: {logbook:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_refuses_another_cluster_version_or_database() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_target";
+    create_sized_indexes(&client, schema, &[100]).await?;
+    let dir = PlanDir::new()?;
+    let original = dir.plan(schema, &[]).await?;
+    let before = index_oids(&client, schema).await?;
+
+    let mut results = Vec::new();
+    for (expected, edit) in [
+        ("Wrong cluster", (|p| p.source.system_identifier = "1".into()) as fn(&mut pg_reindexer::plan_file::PlanFile)),
+        ("major version mismatch", |p| p.source.server_version_num -= 10_000),
+        ("Wrong database", |p| p.source.database = "elsewhere".into()),
+    ] {
+        let mut plan = original.clone();
+        edit(&mut plan);
+        plan.seal()?;
+        dir.overwrite(&plan)?;
+        results.push((expected, dir.apply(&[]).await?));
+    }
+    let after = index_oids(&client, schema).await?;
+    drop_test_schema(&client, schema).await?;
+
+    for (expected, (code, output)) in results {
+        assert_eq!(code, Some(1), "{output}");
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert_eq!(before, after);
+    Ok(())
+}
+
+/// Waits until `check` returns true, for at most 30 seconds
+async fn wait_for_rows(client: &Client, sql: &str, parameter: &str, at_least: i64) -> Result<()> {
+    for _ in 0..300 {
+        let count: i64 = client.query_one(sql, &[&parameter]).await?.get(0);
+        if count >= at_least {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("timed out waiting for: {sql}")
+}
+
+const COMPLETED_ROWS: &str = "SELECT count(*) FROM reindexer.reindex_state WHERE plan_id = $1 AND state = 'completed'";
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_resumes_after_sigint_and_rejects_other_plans() -> Result<()> {
+    let client = create_test_connection().await?;
+    ensure_tool_tables(&client).await?;
+    client.execute("DELETE FROM reindexer.reindex_state", &[]).await?;
+    let schema = "pa_resume";
+    create_sized_indexes(&client, schema, &[100, 200, 300, 400]).await?;
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &["--sort-by", "size"]).await?;
+
+    let (no_progress_code, no_progress) = dir.apply(&["--resume"]).await?;
+
+    let mut child = dir.spawn_apply(&["--pacing-ms", "1500"])?;
+    wait_for_rows(&client, COMPLETED_ROWS, &plan.plan_id, 1).await?;
+    std::process::Command::new("kill").args(["-INT", &child.id().to_string()]).status()?;
+    let status = tokio::task::spawn_blocking(move || child.wait()).await??;
+    let interrupted = plan_state(&client, &plan.plan_id).await?;
+
+    // A different plan must not continue this one
+    let other_dir = PlanDir::new()?;
+    other_dir.plan(schema, &[]).await?;
+    let (other_code, other_output) = other_dir.apply(&["--resume"]).await?;
+
+    // Neither must a reindex run: for it, the plan's unfinished rows are not saved progress
+    let legacy_has_pending = pg_reindexer::state::has_pending_indexes(&client, None).await?;
+    let legacy_loads =
+        pg_reindexer::state::load_pending_indexes_for_schemas(&client, &[schema.to_string()], None).await?;
+    let legacy_preview = run_reindexer(schema, &["--dry-run", "--resume"]).await?;
+    let before_dry = plan_state(&client, &plan.plan_id).await?;
+    let (dry_code, dry_output) = dir.apply(&["--resume", "--dry-run"]).await?;
+    let after_dry = plan_state(&client, &plan.plan_id).await?;
+
+    let (code, output) = dir.apply(&["--resume"]).await?;
+    let finished = plan_state(&client, &plan.plan_id).await?;
+    let logbook = plan_logbook(&client, &plan.plan_id).await?;
+    let (again_code, again) = dir.apply(&["--resume"]).await?;
+    drop_test_schema(&client, schema).await?;
+    client.execute("DELETE FROM reindexer.reindex_state", &[]).await?;
+
+    assert_eq!(no_progress_code, Some(1), "{no_progress}");
+    assert!(no_progress.contains("No saved progress"), "{no_progress}");
+    assert!(status.code().is_some());
+    let done_before = interrupted.values().filter(|s| *s == "completed").count();
+    assert!(done_before >= 1 && done_before < 4, "interrupted mid-run: {interrupted:?}");
+
+    assert_eq!(other_code, Some(1), "{other_output}");
+    assert!(other_output.contains("belongs to a different plan") && other_output.contains(&plan.plan_id), "{other_output}");
+    assert!(!legacy_has_pending && legacy_loads.is_empty(), "a reindex run does not resume plan rows");
+    // With nothing of its own to resume it starts a new session, which as before leaves out
+    // what is already marked completed
+    assert_eq!(previewed(&legacy_preview.log).len(), 4 - done_before, "{}", legacy_preview.log);
+
+    assert_eq!(dry_code, Some(0), "{dry_output}");
+    assert_eq!(before_dry, after_dry, "apply --resume --dry-run writes nothing");
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(previewed(&dry_output), rebuilt(&output, schema), "{output}");
+    assert_eq!(rebuilt(&output, schema).len(), 4 - done_before, "only unfinished items run\n{output}");
+    assert!(finished.values().all(|s| s == "completed"), "{finished:?}");
+    let order: Vec<String> = logbook.iter().filter(|(_, s)| s == "success").map(|(n, _)| n.clone()).collect();
+    assert_eq!(order, plan_names(&plan), "each item rebuilt once, in plan order");
+    assert_eq!(again_code, Some(0), "{again}");
+    assert!(again.contains("Nothing left to do"), "{again}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_recovers_after_being_killed_mid_rebuild() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_killed";
+    create_sized_indexes(&client, schema, &[100, 200, 300]).await?;
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &["--sort-by", "size"]).await?;
+    // Smallest last in size ranking: hold a lock that stalls the second rebuild
+    let blocked_table = plan.items[1].table.clone();
+    let holder = connect_to(&get_db_config().2).await?;
+    holder
+        .batch_execute(&format!("BEGIN; LOCK TABLE {schema}.{blocked_table} IN SHARE UPDATE EXCLUSIVE MODE"))
+        .await?;
+
+    let mut child = dir.spawn_apply(&["--max-transaction-age-seconds", "0"])?;
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'reindexer'
+                   AND wait_event_type = 'Lock' AND query LIKE '%' || $1::text || '%'";
+    wait_for_rows(&client, waiting, schema, 1).await?;
+    child.kill()?;
+    tokio::task::spawn_blocking(move || child.wait()).await??;
+    // The server notices a dead client only later, so end its backends
+    client
+        .execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'reindexer'", &[])
+        .await?;
+    holder.batch_execute("COMMIT").await?;
+    let killed = plan_state(&client, &plan.plan_id).await?;
+
+    let (code, output) = dir.apply(&["--resume", "--clean-orphaned-indexes"]).await?;
+    let finished = plan_state(&client, &plan.plan_id).await?;
+    let leftovers: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+             JOIN pg_namespace n ON n.oid = i.relnamespace
+             WHERE n.nspname = $1 AND (NOT x.indisvalid OR i.relname LIKE '%ccnew%')",
+            &[&schema],
+        )
+        .await?
+        .get(0);
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(killed.values().filter(|s| *s == "in_progress").count(), 1, "{killed:?}");
+    assert_eq!(code, Some(0), "{output}");
+    assert!(finished.values().all(|s| s == "completed") && finished.len() == 3, "{finished:?}\n{output}");
+    assert_eq!(leftovers, 0, "--clean-orphaned-indexes removes what the killed rebuild left\n{output}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_long_transaction_exits_3_and_can_be_turned_off() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_longtxn";
+    create_sized_indexes(&client, schema, &[100, 100]).await?;
+    let dir = PlanDir::new()?;
+    dir.plan(schema, &[]).await?;
+    let database: &'static str = Box::leak(get_db_config().2.into_boxed_str());
+    let holder = hold_open_aged(
+        database,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM pg_class",
+        12,
+        "COMMIT",
+    )
+    .await?;
+
+    let before = index_oids(&client, schema).await?;
+    let (code, output) = dir
+        .apply(&["--max-transaction-age-seconds", "1", "--long-transaction-wait-secs", "2"])
+        .await?;
+    let after = index_oids(&client, schema).await?;
+    let (off_code, off_output) = dir
+        .apply(&["--max-transaction-age-seconds", "0", "--concurrently", "false"])
+        .await?;
+    holder.await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(code, Some(3), "{output}");
+    assert_eq!(before, after, "nothing was rebuilt");
+    assert_eq!(off_code, Some(0), "{off_output}");
+    assert_eq!(rebuilt(&off_output, schema).len(), 2, "{off_output}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_with_tablespace_comment_analyze_and_throttle() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_options";
+    let tablespace = "reindexer_test_space";
+    let has_tablespace: bool = client
+        .query_one("SELECT EXISTS (SELECT 1 FROM pg_tablespace WHERE spcname = $1)", &[&tablespace])
+        .await?
+        .get(0);
+    create_sized_indexes(&client, schema, &[100, 200]).await?;
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &[]).await?;
+
+    let mut args = vec!["--comment", "--analyze-tables", "t0", "--max-replica-lag-bytes", "1000000", "--pacing-ms", "1"];
+    if has_tablespace {
+        args.extend(["--tablespace", tablespace]);
+    }
+    let (code, output) = dir.apply(&args).await?;
+    let commented: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND obj_description(c.oid, 'pg_class') LIKE 'Reindexed by pg-reindexer%'",
+            &[&schema],
+        )
+        .await?
+        .get(0);
+    // A rebuild, even onto another tablespace, keeps the definition hash: the same plan
+    // still matches
+    let (second_code, second) = dir.apply(&["--on-drift", "abort"]).await?;
+    let moved: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND tablespace = $2",
+            &[&schema, &tablespace],
+        )
+        .await?
+        .get(0);
+    let wanted: Vec<(&str, &str)> = plan.items.iter().map(|i| (schema, i.index.as_str())).collect();
+    client.batch_execute(&format!("SET search_path = {schema}")).await?;
+    let current = pg_reindexer::drift::fetch_catalog_indexes(&client, &wanted).await?;
+    let search_path: String = client.query_one("SHOW search_path", &[]).await?.get(0);
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(commented, 2, "{output}");
+    assert!(output.contains(&format!("ANALYZE completed for {schema}.t0")), "{output}");
+    assert_eq!(second_code, Some(0), "{second}");
+    if has_tablespace {
+        assert_eq!(moved, 2, "{output}");
+    } else {
+        eprintln!("tablespace {tablespace} not present: that part was not exercised");
+    }
+    for item in &plan.items {
+        assert_eq!(current[&(schema.to_string(), item.index.clone())].indexdef_md5, item.indexdef_md5,
+            "the hash is the same whatever search_path the session has");
+    }
+    assert_eq!(search_path, schema, "the caller's search_path is left alone");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_bloat_filter_leaves_unknown_bloat_out_and_counts_it() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "pa_bloat";
+    drop_test_schema(&client, schema).await?;
+    create_index_for_bloat(&client, schema, "idx_t", 100_000, true).await?;
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {schema}.tiny (id int); CREATE INDEX idx_tiny ON {schema}.tiny (id);"
+        ))
+        .await?;
+    let (_, _, database, user, password) = get_db_config();
+    let dir = PlanDir::new()?;
+    let path = dir.path("plan.json");
+    let (code, output) = run_subcommand(
+        "plan", &database, &user, &password,
+        &["--schema", schema, "--format", "plan", "-o", &path, "--reindex-only-bloated", "30"],
+    )
+    .await?;
+    let filtered = pg_reindexer::plan_file::PlanFile::read(&path)?;
+    let unfiltered = dir.plan(schema, &[]).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(plan_names(&filtered), ["idx_t"]);
+    assert!(output.contains("1 whose bloat cannot be estimated"), "{output}");
+    assert_eq!(unfiltered.items.len(), 2);
+    let tiny = unfiltered.items.iter().find(|i| i.index == "idx_tiny").unwrap();
+    assert_eq!(tiny.estimated_bloat_percent, None, "unknown is null, not 0");
+    Ok(())
+}
+
+/// A fresh database and a role that may only read: planning must work and write nothing,
+/// a dry run must not create the tool's schema, and a run must upgrade tables made by an
+/// earlier release.
+#[tokio::test]
+#[ignore] // Requires database connection and a superuser
+async fn test_plan_apply_permissions_dry_run_and_table_upgrade() -> Result<()> {
+    let admin = create_test_connection().await?;
+    let (_, _, _, user, password) = get_db_config();
+    let database = "pa_fresh_db";
+    let role = "pa_reader";
+    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).await?;
+    admin.batch_execute(&format!("CREATE DATABASE {database}")).await?;
+    admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).await?;
+    admin.batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'pa-reader-secret'")).await?;
+    let client = connect_to(database).await?;
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA app; CREATE TABLE app.t (id int); CREATE INDEX app_idx ON app.t (id);
+             GRANT USAGE ON SCHEMA app TO {role}; GRANT SELECT ON app.t TO {role}"
+        ))
+        .await?;
+    let dir = PlanDir::new()?;
+    let path = dir.path("plan.json");
+    let (plan_code, plan_output) = run_subcommand(
+        "plan", database, role, "pa-reader-secret",
+        &["--schema", "app", "--format", "plan", "-o", &path],
+    )
+    .await?;
+    let tool_schema = "SELECT to_regnamespace('reindexer') IS NOT NULL";
+    let after_plan: bool = client.query_one(tool_schema, &[]).await?.get(0);
+    let written = std::fs::read_to_string(&path)?;
+    assert!(!written.contains("pa-reader-secret") && !written.contains("password"), "{written}");
+
+    let apply_args = dir.apply_args(&["--dry-run"]);
+    let apply_args: Vec<&str> = apply_args.iter().map(String::as_str).collect();
+    let (dry_code, dry_output) = run_subcommand("apply", database, &user, &password, &apply_args).await?;
+    let after_dry: bool = client.query_one(tool_schema, &[]).await?.get(0);
+
+    // Tables as an earlier release made them: no plan_id, and a row of an unfinished run
+    client
+        .batch_execute(
+            "CREATE SCHEMA reindexer;
+             CREATE TABLE reindexer.reindex_logbook (schema_name VARCHAR(255) NOT NULL, index_name VARCHAR(255) NOT NULL,
+               index_type VARCHAR(255) NOT NULL, reindex_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+               reindex_status VARCHAR(255) NOT NULL, before_size BIGINT, after_size BIGINT, size_change REAL, reindex_duration REAL);
+             INSERT INTO reindexer.reindex_logbook VALUES ('old', 'old_idx', 'btree', now(), 'success', 1, 1, 0, 0);
+             CREATE TABLE reindexer.reindex_state (id SERIAL PRIMARY KEY, schema_name VARCHAR(255) NOT NULL,
+               table_name VARCHAR(255) NOT NULL, index_name VARCHAR(255) NOT NULL, index_type VARCHAR(255) NOT NULL,
+               state VARCHAR(50) NOT NULL DEFAULT 'pending', session_id VARCHAR(255),
+               created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+               UNIQUE(schema_name, index_name));
+             INSERT INTO reindexer.reindex_state (schema_name, table_name, index_name, index_type) VALUES ('old', 't', 'old_idx', 'btree')",
+        )
+        .await?;
+    // On the old tables a resume preview still reads them, and apply finds nothing to resume
+    let resume_args = dir.apply_args(&["--resume", "--dry-run"]);
+    let resume_args: Vec<&str> = resume_args.iter().map(String::as_str).collect();
+    let (old_resume_code, old_resume) = run_subcommand("apply", database, &user, &password, &resume_args).await?;
+
+    let apply_args = dir.apply_args(&[]);
+    let apply_args: Vec<&str> = apply_args.iter().map(String::as_str).collect();
+    let (code, output) = run_subcommand("apply", database, &user, &password, &apply_args).await?;
+    let old_rows: i64 = client
+        .query_one("SELECT count(*) FROM reindexer.reindex_logbook WHERE schema_name = 'old' AND plan_id IS NULL", &[])
+        .await?
+        .get(0);
+    let kept_state: i64 = client
+        .query_one("SELECT count(*) FROM reindexer.reindex_state WHERE schema_name = 'old' AND state = 'pending'", &[])
+        .await?
+        .get(0);
+    let new_rows: i64 = client
+        .query_one("SELECT count(*) FROM reindexer.reindex_logbook WHERE schema_name = 'app' AND plan_id IS NOT NULL", &[])
+        .await?
+        .get(0);
+    drop(client);
+    admin.batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)")).await?;
+    admin.batch_execute(&format!("DROP ROLE {role}")).await?;
+
+    assert_eq!(plan_code, Some(0), "{plan_output}");
+    assert!(!after_plan, "plan creates nothing");
+    assert_eq!(dry_code, Some(0), "{dry_output}");
+    assert!(!after_dry, "apply --dry-run creates nothing");
+    assert_eq!(previewed(&dry_output), ["app_idx"], "{dry_output}");
+    assert_eq!(old_resume_code, Some(1), "{old_resume}");
+    assert!(old_resume.contains("No saved progress"), "{old_resume}");
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!((old_rows, new_rows, kept_state), (1, 1, 1), "old rows are kept, other schemas' state too");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_skips_indexes_that_dropped_below_the_bloat_threshold() -> Result<()> {
+    let client = create_test_connection().await?;
+    ensure_tool_tables(&client).await?;
+    let schema = "pa_rebloat";
+    drop_test_schema(&client, schema).await?;
+    create_test_schema(&client, schema).await?;
+    for table in ["still", "rebuilt", "emptied"] {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {schema}.{table} AS SELECT g AS id FROM generate_series(1, 100000) g;
+                 CREATE INDEX idx_{table} ON {schema}.{table} (id);
+                 DELETE FROM {schema}.{table} WHERE id % 10 <> 0"
+            ))
+            .await?;
+        // VACUUM cannot share a multi-statement batch
+        client.batch_execute(&format!("VACUUM ANALYZE {schema}.{table}")).await?;
+    }
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &["--reindex-only-bloated", "30"]).await?;
+    let mut planned = plan_names(&plan);
+    planned.sort();
+    assert_eq!(planned, ["idx_emptied", "idx_rebuilt", "idx_still"]);
+
+    // After the plan: one is rebuilt by someone else, one shrinks to a page (bloat unknown)
+    client.batch_execute(&format!("REINDEX INDEX {schema}.idx_rebuilt")).await?;
+    client.batch_execute(&format!("TRUNCATE {schema}.emptied")).await?;
+
+    let before = index_oids(&client, schema).await?;
+    let (dry_code, dry_output) = dir.apply(&["--dry-run", "--on-drift", "abort"]).await?;
+    let after_dry = (index_oids(&client, schema).await?, plan_logbook(&client, &plan.plan_id).await?);
+    // Skips for bloat are not drift, so abort lets the run go ahead
+    let (code, output) = dir.apply(&["--on-drift", "abort"]).await?;
+    let after = index_oids(&client, schema).await?;
+    let mut logbook = plan_logbook(&client, &plan.plan_id).await?;
+    let saved = plan_state(&client, &plan.plan_id).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(dry_code, Some(0), "{dry_output}");
+    assert_eq!(previewed(&dry_output), ["idx_still"], "{dry_output}");
+    assert_eq!(after_dry, (before.clone(), Vec::new()), "a dry run writes nothing");
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(rebuilt(&output, schema), previewed(&dry_output), "{output}");
+    assert_eq!(changed_oids(&before, &after), ["idx_still"], "{output}");
+    logbook.sort();
+    let expected: Vec<(String, String)> = [
+        ("idx_emptied", "below_bloat_threshold"),
+        ("idx_rebuilt", "below_bloat_threshold"),
+        ("idx_still", "success"),
+    ]
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .into();
+    assert_eq!(logbook, expected, "{output}");
+    assert_eq!(
+        saved.values().map(String::as_str).collect::<Vec<_>>(),
+        ["skipped", "skipped", "completed"],
+        "by name: emptied, rebuilt, still"
+    );
+    Ok(())
+}

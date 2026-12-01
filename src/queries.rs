@@ -71,6 +71,24 @@ pub const ANALYZE_TABLE_SKIP_LOCKED: &str = r#"ANALYZE (SKIP_LOCKED) "{}"."{}" "
 /// Plain ANALYZE — fallback for PostgreSQL < 14
 pub const ANALYZE_TABLE: &str = r#"ANALYZE "{}"."{}" "#;
 
+/// Identifies the cluster; physical standbys share it with their primary
+pub const GET_SYSTEM_IDENTIFIER: &str = "SELECT system_identifier::text FROM pg_control_system()";
+
+/// Invalid indexes on any of the tables named by the pairs ($1 schemas, $2 tables). Used to
+/// find what a failed REINDEX CONCURRENTLY left behind on the tables of a plan.
+pub const GET_INVALID_INDEXES_ON_TABLES: &str = r#"
+    SELECT n.nspname::text, i.relname::text, t.relname::text, am.amname::text
+    FROM pg_index x
+    JOIN pg_class i     ON i.oid = x.indexrelid
+    JOIN pg_class t     ON t.oid = x.indrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    JOIN pg_am am       ON am.oid = i.relam
+    WHERE NOT x.indisvalid
+      AND i.relkind = 'i'
+      AND (n.nspname::text, t.relname::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+    ORDER BY 1, 2
+"#;
+
 /// PostgreSQL server version number (for example: 140010 for 14.10)
 pub const GET_PG_VERSION_NUM: &str = "SELECT current_setting('server_version_num')::int";
 

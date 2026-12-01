@@ -18,6 +18,7 @@ A high-performance, production-ready PostgreSQL index maintenance tool written i
 - **Fine-grained control** — bloat filtering, size limits, per-index exclusions, configurable parallelism, and maintenance memory settings
 - **Replica lag awareness** — adaptive throttling pauses index acquisition when replication lag exceeds a configured threshold, protecting standbys automatically
 - **Pre-flight planning** — `plan` subcommand produces a ranked, read-only index worklist (JSON or CSV) so you can review what will be reindexed before touching the database
+- **Plan, review, apply** — `plan --format plan` writes a checksummed worklist and `apply` runs exactly that list, after checking that the database still matches it
 - **Production-ready observability** — every operation logged to `reindexer.reindex_logbook` with before/after sizes and duration
 
 ## Who Is This For?
@@ -43,6 +44,7 @@ It's a particularly good fit if you are:
 - [Quick Start](#quick-start)
 - [Usage Examples](#usage-examples)
 - [Plan Subcommand](#plan-subcommand)
+- [Plan and Apply](#plan-and-apply)
 - [Configuration File](#configuration-file)
 - [Environment Variables](#environment-variables)
 - [Command Line Interface](#command-line-interface)
@@ -161,14 +163,90 @@ Multiple criteria can be combined with a comma (`--sort-by bloat,size`). Each cr
   -s, --schema <SCHEMA>           Schema name(s), comma-separated
       --discover-all-schemas      Discover all user schemas automatically
       --sort-by <CRITERIA>        Comma-separated ranking criteria: bloat, size, scan-frequency, age [default: bloat]
-      --format <FORMAT>           Output format: json or csv [default: json]
-      --output <FILE>             Write output to file instead of stdout
+  -t, --table <TABLE>             Only indexes on tables with this name
+      --min-size-gb <GB>          Only indexes of at least this size [default: no limit]
+      --max-size-gb <GB>          Only indexes smaller than this size [default: no limit]
+      --exclude-indexes <INDEXES> Comma-separated index names to leave out
+      --reindex-only-bloated <PERCENTAGE>
+                                  Only indexes with estimated bloat at or above this %
+      --format <FORMAT>           Output format: json, csv or plan [default: json]
+  -o, --output <FILE>             Write output to file instead of stdout
+      --force                     With --format plan: overwrite the output file if it exists
       --sslmode <MODE>            SSL mode: disable, require, verify-ca, verify-full [default: disable]
       --ssl-ca-cert <FILE>        Path to CA certificate
       --ssl-client-cert <FILE>    Path to client certificate
       --ssl-client-key <FILE>     Path to client private key
       --config <FILE>             Path to TOML configuration file
 ```
+
+With `--reindex-only-bloated`, indexes whose bloat cannot be estimated are left out, and their number is reported on stderr. In a TOML file, `table`, `min-size-gb`, `max-size-gb`, `exclude-indexes` and `reindex-only-bloated` affect `plan` only with `format = "plan"` (or `--format plan`): `json` and `csv` output take these filters from the command line only.
+
+## Plan and Apply
+
+Split "decide what to reindex" from "do it":
+
+```bash
+# 1. Write a plan file. Read-only: nothing is created or changed in the database.
+pg-reindexer plan --database payments --schema public --sort-by bloat,size --format plan -o plan.json
+
+# 2. Review it (you may delete entries), and record its sha256 in your change ticket.
+
+# 3. Preview, then run exactly that list.
+pg-reindexer apply --plan plan.json --database payments --dry-run
+pg-reindexer apply --plan plan.json --database payments --expect-sha256 <hex from the ticket> --threads 4
+```
+
+### What a plan contains
+
+Plain, **non-unique B-tree indexes only**. Primary key indexes, unique indexes (including unique constraints), indexes backing exclusion constraints, other access methods, invalid indexes and temporary `_ccnew` indexes are never planned. This cannot be configured, and `apply` enforces it again from the database catalog, immediately before each rebuild, whatever the file says. Indexes on partitions are included when the partition's schema is planned.
+
+The file is JSON: the cluster's system identifier, server version and database, a record of the selection, and the ordered items (`schema`, `table`, `index`, size, estimated bloat or `null`, scan count and a hash of the index definition). It holds **no SQL and no credentials**; `apply` builds every statement itself. `plan` does not overwrite an existing file without `--force`, and prints the plan id and SHA-256 on stderr. Reading the system identifier needs `EXECUTE` on `pg_control_system()`, which some managed services restrict. With `--format plan`, put every option after the word `plan`.
+
+The `sha256` detects accidental edits and truncation. It is **not a signature**: anyone who can edit the file can recompute it. To tie a run to an approved plan, pass the hash from your approval with `--expect-sha256`; it is compared with a hash computed from the file's content. If you edit a plan (deleting entries is the usual reason), `apply` refuses it unless you add `--allow-modified-plan`, which is logged as a warning and recorded in the logbook. To reorder entries, move them and renumber `seq`, which must increase from entry to entry.
+
+### What apply checks
+
+1. **Before connecting:** the file format, checksum, `--expect-plan-id`, `--expect-sha256`, and age (`--max-plan-age-hours`, default 168; `0` turns the limit off).
+2. **The target:** same cluster (system identifier), same PostgreSQL major version, same database, and not a standby. Connection settings are never taken from the file, so name the database with `--database`, `PG_DATABASE` or the config file.
+3. **Drift:** every item is compared with the catalog.
+
+| What changed since the plan was made | What happens |
+|---|---|
+| Index dropped, moved to another table, or definition changed | Skipped, `skipped_plan_drift` |
+| Index is now a primary key, unique, exclusion-constraint or non-B-tree index | Skipped, `skipped_plan_drift` |
+| Index is invalid or not ready | Skipped, `invalid_index` |
+| Index grew by more than 100 % | Warning only |
+
+`--on-drift skip` (default) runs the rest. `--on-drift abort` stops before any work starts if anything would be skipped.
+
+The surviving indexes run **in plan order** through the same engine as a normal run: safety checks, long-transaction check, replica lag throttling, validation, logbook, and optionally `--comment`, `--tablespace` and `--analyze-tables`. With several threads, indexes of one table keep their relative order and different tables run in parallel. A long-running transaction stop exits with code **3**; other failures exit with code 1. As in a normal run, an individual index that fails to rebuild is recorded as `failed` in the logbook.
+
+**Bloat is checked again.** If the plan was made with `--reindex-only-bloated`, `apply` estimates each index again just before rebuilding it, with the threshold recorded in the plan. An index that has dropped below the threshold, for example because something else already rebuilt it, is skipped and logged as `below_bloat_threshold`. As in a normal run, an index whose bloat can no longer be estimated is skipped too, with a warning. These skips are not drift, so `--on-drift abort` does not stop on them. `apply` only ever drops entries this way; it never adds indexes. A plan made without the filter is not checked for bloat. See [Bloat Estimate](#bloat-estimate) for how far to trust the estimate.
+
+`--dry-run` performs every check above, including this one, and prints the statements, **without writing anything**.
+
+### Resuming
+
+```bash
+pg-reindexer apply --plan plan.json --database payments --resume
+```
+
+`--resume` continues only the unfinished entries of the same plan, with the drift check repeated. A different plan file is refused. A plan older than the age limit needs a higher `--max-plan-age-hours` to be resumed. A normal reindex run never resumes a plan's entries, and **a normal run without `--resume` clears the saved progress of the schemas it runs on**, including a plan's.
+
+### Apply options
+
+`apply --help` lists all of them. The plan is the selection, so selection options (`--schema`, `--table`, `--index-type`, `--exclude-indexes`, size and bloat filters, ordering) are refused; the same keys in a shared config file are ignored with a warning. Options typed before the word `apply` are refused. Execution options work as in a normal run, plus:
+
+| Option | Meaning |
+|---|---|
+| `--plan <FILE>` | The plan file (required) |
+| `--max-plan-age-hours <HOURS>` | Refuse older plans [default: 168; 0 = no limit] |
+| `--on-drift <ACTION>` | `skip` (default) or `abort` |
+| `--expect-plan-id <UUID>` | Refuse a different plan |
+| `--expect-sha256 <HEX>` | Refuse different content |
+| `--allow-modified-plan` | Accept a plan that no longer matches its own checksum |
+
+`max-plan-age-hours` and `on-drift` can also be set in the config file; a value typed on the command line wins.
 
 ## Configuration File
 
@@ -314,6 +392,7 @@ For exact figures use `pgstatindex` from the `pgstattuple` extension.
 - **SSL/TLS**: Full certificate support including custom CA and mutual TLS
 - **Config file**: TOML configuration with CLI override support
 - **Plan subcommand**: Read-only ranked index worklist (JSON/CSV) with multi-criteria scoring — review before you run
+- **Plan and apply**: A checksummed plan file, executed in order after drift checks, with its `plan_id` on every logbook row
 - **Replica lag throttling**: Adaptive acquisition pause when standby lag exceeds a threshold; hard time limit prevents indefinite waiting
 - **Pacing**: Configurable inter-acquisition sleep to reduce platform pressure during live traffic
 - **Post-reindex ANALYZE hook**: Optional `--analyze-tables` refreshes planner stats for selected tables that had completed reindex work (PG14+ uses `ANALYZE (SKIP_LOCKED)`, older versions use plain `ANALYZE`)
@@ -335,7 +414,8 @@ CREATE TABLE reindexer.reindex_logbook (
     before_size      BIGINT,
     after_size       BIGINT,
     size_change      REAL,
-    reindex_duration REAL
+    reindex_duration REAL,
+    plan_id          TEXT          -- set for rows written by apply
 );
 
 -- Session state for resumable runs (cleared at the start of each fresh run)
@@ -349,12 +429,15 @@ CREATE TABLE reindexer.reindex_state (
     session_id  VARCHAR(255),
     created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    plan_id     TEXT,         -- set for rows saved by apply
     UNIQUE (schema_name, index_name)
 );
 
 CREATE INDEX idx_reindex_state_state      ON reindexer.reindex_state (state);
 CREATE INDEX idx_reindex_state_session_id ON reindexer.reindex_state (session_id);
 ```
+
+**Upgrading:** tables made by earlier versions get the nullable `plan_id` columns automatically at the start of the next run. Existing rows are not changed, and older binaries keep working with the new columns. Adding a column needs ownership of the table: without it a normal run logs a warning and continues, while `apply` stops.
 
 ### Logbook Status Values
 
@@ -367,6 +450,8 @@ CREATE INDEX idx_reindex_state_session_id ON reindexer.reindex_state (session_id
 | `below_bloat_threshold` | Estimated bloat below the threshold, or bloat could not be estimated (the log says which) |
 | `invalid_index` | Index was found to be invalid |
 | `excluded` | Excluded via `--exclude-indexes` |
+| `skipped_plan_drift` | `apply`: the index no longer matches the plan (the log says why) |
+| `plan_override` | `apply`: the run accepted a modified plan (`--allow-modified-plan`); one row per run, with `*` as schema and index |
 
 ## License
 

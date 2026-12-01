@@ -145,6 +145,18 @@ fn escape_libpq_value(s: &str) -> String {
     }
 }
 
+/// The cluster's system identifier, which plan files use to name the cluster they were made on
+pub async fn get_system_identifier(client: &tokio_postgres::Client) -> Result<String> {
+    let row = client
+        .query_one(crate::queries::GET_SYSTEM_IDENTIFIER, &[])
+        .await
+        .context(
+            "Failed to read the cluster's system identifier. Plan files need EXECUTE on \
+             pg_control_system(); some managed PostgreSQL services restrict it.",
+        )?;
+    Ok(row.get(0))
+}
+
 pub async fn set_session_parameters(
     client: &tokio_postgres::Client,
     maintenance_work_mem_gb: u64,

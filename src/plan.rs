@@ -1,8 +1,15 @@
 use clap::{parser::ValueSource, ArgMatches};
-use crate::connection::{ConnectionConfig, create_connection_ssl};
+use crate::config::MAX_BLOAT_THRESHOLD_PERCENTAGE;
+use crate::index_operations::{bloat_skip_message, parse_name_list};
+use crate::connection::{create_connection_ssl, get_system_identifier, ConnectionConfig};
+use crate::drift::{fetch_catalog_indexes, ineligibility_reason, CatalogMap};
+use crate::plan_file::{
+    check_output_free, write_atomic, PlanFile, PlanItem, PlanSelection, PlanSource, BLOAT_METHOD,
+    FORMAT_VERSION, PLAN_ACCESS_METHOD,
+};
 use crate::logging::Logger;
 use crate::queries::{GET_PLAN_INDEXES, GET_PLAN_INDEXES_COMPAT};
-use crate::schema::discover_all_user_schemas;
+use crate::schema::{discover_all_user_schemas, schema_exists};
 use crate::types::{LogFormat, PlanIndexInfo, PlanOutputFormat, SortBy, SslMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -67,6 +74,25 @@ pub struct PlanArgs {
     )]
     pub config: Option<String>,
 
+    #[arg(short = 't', long, help = "Only indexes on tables with this name")]
+    pub table: Option<String>,
+
+    #[arg(long, help = "Only indexes of at least this size in GB (default: no limit)")]
+    pub min_size_gb: Option<u64>,
+
+    #[arg(long, help = "Only indexes smaller than this size in GB (default: no limit)")]
+    pub max_size_gb: Option<u64>,
+
+    #[arg(long, help = "Comma-separated list of index names to leave out")]
+    pub exclude_indexes: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "PERCENTAGE",
+        help = "Only indexes whose estimated bloat is at or above this percentage (0-100). Indexes whose bloat cannot be estimated are left out and counted on stderr."
+    )]
+    pub reindex_only_bloated: Option<u8>,
+
     #[arg(
         long,
         default_value = "bloat",
@@ -78,12 +104,15 @@ pub struct PlanArgs {
         long,
         default_value = "json",
         value_parser = clap::value_parser!(PlanOutputFormat),
-        help = "Output format: json or csv"
+        help = "Output format: json, csv, or plan (a plan file for the apply subcommand; plain non-unique B-tree indexes only)"
     )]
     pub format: PlanOutputFormat,
 
-    #[arg(long, help = "Write output to file instead of stdout")]
+    #[arg(short = 'o', long, help = "Write output to file instead of stdout")]
     pub output: Option<String>,
+
+    #[arg(long, help = "With --format plan: overwrite the output file if it exists")]
+    pub force: bool,
 }
 
 /// Top-level keys the plan subcommand reads from a TOML file, in addition to `CONFIG_FILE_KEYS`.
@@ -105,6 +134,11 @@ struct PlanConfig {
     ssl_ca_cert: Option<String>,
     ssl_client_cert: Option<String>,
     ssl_client_key: Option<String>,
+    table: Option<String>,
+    min_size_gb: Option<u64>,
+    max_size_gb: Option<u64>,
+    exclude_indexes: Option<String>,
+    reindex_only_bloated: Option<u8>,
     sort_by: Option<String>,
     format: Option<String>,
     output: Option<String>,
@@ -122,6 +156,7 @@ fn load_plan_config(path: &str) -> Result<PlanConfig> {
     let known: Vec<&str> = crate::config::CONFIG_FILE_KEYS
         .iter()
         .chain(PLAN_CONFIG_KEYS.iter())
+        .chain(crate::config::APPLY_CONFIG_KEYS.iter())
         .copied()
         .collect();
     for unknown in crate::config::find_unknown_config_keys(&content, &known) {
@@ -187,7 +222,97 @@ fn merge_plan_config(cfg: PlanConfig, mut args: PlanArgs, matches: &ArgMatches) 
     if args.output.is_none() {
         args.output = cfg.output;
     }
+    // A shared file often sets these for the reindex run. json and csv never applied them, so
+    // only a plan file takes them from the file: existing json and csv output stays the same.
+    if args.format != PlanOutputFormat::Plan {
+        return args;
+    }
+    if args.table.is_none() {
+        args.table = cfg.table;
+    }
+    if args.min_size_gb.is_none() {
+        args.min_size_gb = cfg.min_size_gb;
+    }
+    if args.max_size_gb.is_none() {
+        args.max_size_gb = cfg.max_size_gb;
+    }
+    if args.exclude_indexes.is_none() {
+        args.exclude_indexes = cfg.exclude_indexes;
+    }
+    if args.reindex_only_bloated.is_none() {
+        args.reindex_only_bloated = cfg.reindex_only_bloated;
+    }
     args
+}
+
+/// Which of the ranked candidates a plan keeps. The default keeps everything.
+#[derive(Debug, Default)]
+struct SelectionFilter {
+    table: Option<String>,
+    min_size_gb: Option<u64>,
+    max_size_gb: Option<u64>,
+    exclude_indexes: Vec<String>,
+    reindex_only_bloated: Option<u8>,
+}
+
+/// How many indexes the bloat filter left out, by reason
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BloatFilterCounts {
+    below_threshold: usize,
+    unknown: usize,
+}
+
+impl SelectionFilter {
+    fn from_args(args: &PlanArgs) -> Result<Self> {
+        if args.reindex_only_bloated.is_some_and(|t| t > MAX_BLOAT_THRESHOLD_PERCENTAGE) {
+            anyhow::bail!("--reindex-only-bloated must be between 0 and {MAX_BLOAT_THRESHOLD_PERCENTAGE}");
+        }
+        if let (Some(min), Some(max)) = (args.min_size_gb, args.max_size_gb)
+            && min > max
+        {
+            anyhow::bail!("Minimum index size ({min} GB) cannot be greater than maximum index size ({max} GB)");
+        }
+        Ok(Self {
+            table: args.table.clone(),
+            min_size_gb: args.min_size_gb,
+            max_size_gb: args.max_size_gb,
+            exclude_indexes: parse_name_list(args.exclude_indexes.as_deref()),
+            reindex_only_bloated: args.reindex_only_bloated,
+        })
+    }
+
+    /// Applies the filters. Sizes work as in a reindex run: at least the minimum, below the
+    /// maximum. The bloat filter runs last, so its counts cover only otherwise selected indexes.
+    fn apply(&self, rows: Vec<PlanIndexInfo>) -> (Vec<PlanIndexInfo>, BloatFilterCounts) {
+        let bytes = |gb: u64| i64::try_from(gb.saturating_mul(1 << 30)).unwrap_or(i64::MAX);
+        let mut counts = BloatFilterCounts::default();
+        let selected = rows
+            .into_iter()
+            .filter(|row| self.table.as_ref().is_none_or(|t| *t == row.table_name))
+            .filter(|row| self.min_size_gb.is_none_or(|min| row.size_bytes >= bytes(min)))
+            .filter(|row| self.max_size_gb.is_none_or(|max| row.size_bytes < bytes(max)))
+            .filter(|row| !self.exclude_indexes.contains(&row.index_name))
+            .filter(|row| {
+                let Some(threshold) = self.reindex_only_bloated else {
+                    return true;
+                };
+                // The same decision, on the same two decimals, as a reindex run
+                let bloat = row.estimated_bloat_percent.map(round_percent);
+                let skipped = bloat_skip_message(bloat, threshold, "", "", "").is_some();
+                if skipped && bloat.is_none() {
+                    counts.unknown += 1;
+                } else if skipped {
+                    counts.below_threshold += 1;
+                }
+                !skipped
+            })
+            .collect();
+        (selected, counts)
+    }
+}
+
+fn round_percent(percent: f64) -> f64 {
+    (percent * 100.0).round() / 100.0
 }
 
 fn parse_sort_criteria(sort_by: &str) -> Result<Vec<SortBy>> {
@@ -356,11 +481,109 @@ fn output_csv(ranked: &[PlanIndexInfo], dest: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// Entry point for the `plan` subcommand
-pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
+/// The candidates a plan file may contain, still unranked
+async fn eligible_rows(
+    client: &tokio_postgres::Client,
+    rows: Vec<PlanIndexInfo>,
+) -> Result<(Vec<PlanIndexInfo>, CatalogMap)> {
+    let wanted: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.schema_name.as_str(), r.index_name.as_str()))
+        .collect();
+    let catalog = fetch_catalog_indexes(client, &wanted).await?;
+    let eligible = rows
+        .into_iter()
+        .filter(|row| {
+            catalog
+                .get(&(row.schema_name.clone(), row.index_name.clone()))
+                .is_some_and(|c| ineligibility_reason(c).is_none() && c.is_valid && c.is_ready)
+        })
+        .collect();
+    Ok((eligible, catalog))
+}
+
+/// Plan items in ranked order. Every ranked row must be in `catalog`.
+fn plan_items(ranked: &[PlanIndexInfo], catalog: &CatalogMap) -> Result<Vec<PlanItem>> {
+    ranked
+        .iter()
+        .zip(1u64..)
+        .map(|(row, seq)| {
+            let current = catalog
+                .get(&(row.schema_name.clone(), row.index_name.clone()))
+                .with_context(|| format!("No catalog data for {}.{}", row.schema_name, row.index_name))?;
+            Ok(PlanItem {
+                seq,
+                schema: row.schema_name.clone(),
+                table: current.table.clone(),
+                index: row.index_name.clone(),
+                access_method: current.access_method.clone(),
+                size_bytes: current.size_bytes,
+                estimated_bloat_percent: row.estimated_bloat_percent.map(round_percent),
+                scan_count: row.scan_count,
+                indexdef_md5: current.indexdef_md5.clone(),
+            })
+        })
+        .collect()
+}
+
+async fn plan_source(client: &tokio_postgres::Client, connection: &ConnectionConfig) -> Result<PlanSource> {
+    let row = client
+        .query_one("SELECT current_database()::text, current_setting('server_version_num')::int", &[])
+        .await
+        .context("Failed to read the database name and server version")?;
+    Ok(PlanSource {
+        database: row.get(0),
+        host: connection.host.clone(),
+        port: connection.port,
+        server_version_num: row.get(1),
+        system_identifier: get_system_identifier(client).await?,
+    })
+}
+
+fn write_plan_file(plan: &PlanFile, output: Option<&str>, force: bool) -> Result<()> {
+    let json = plan.to_json()?;
+    match output {
+        Some(path) => write_atomic(path, &json, force)?,
+        None => std::io::stdout().lock().write_all(json.as_bytes())?,
+    }
+    // On stderr, so that stdout stays a valid plan file
+    if plan.items.is_empty() {
+        eprintln!("Warning: no index qualifies; the plan is empty");
+    }
+    eprintln!(
+        "Plan {}: {} index(es){}\nsha256: {}",
+        plan.plan_id,
+        plan.items.len(),
+        output.map(|path| format!(" written to {path}")).unwrap_or_default(),
+        plan.sha256
+    );
+    Ok(())
+}
+
+/// Entry point for the `plan` subcommand. `flags_before_subcommand` names the options that
+/// were typed before `plan`, where they have no effect.
+pub async fn run_plan(
+    mut args: PlanArgs,
+    matches: &ArgMatches,
+    flags_before_subcommand: &[String],
+) -> Result<()> {
     if let Some(config_path) = args.config.clone() {
         let cfg = load_plan_config(&config_path)?;
         args = merge_plan_config(cfg, args, matches);
+    }
+
+    let for_plan_file = args.format == PlanOutputFormat::Plan;
+    if for_plan_file {
+        // A plan is reviewed and then executed, so an option must never be silently dropped
+        if !flags_before_subcommand.is_empty() {
+            anyhow::bail!(
+                "With --format plan, put options after 'plan'. Not accepted before it: {}",
+                flags_before_subcommand.join(", ")
+            );
+        }
+        if let Some(path) = &args.output {
+            check_output_free(path, args.force)?;
+        }
     }
 
     if args.schema.is_none() && !args.discover_all_schemas {
@@ -370,6 +593,7 @@ pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
     }
 
     let criteria = parse_sort_criteria(&args.sort_by)?;
+    let filter = SelectionFilter::from_args(&args)?;
 
     let conn_cfg = ConnectionConfig::from_args(
         args.host.clone(),
@@ -411,7 +635,51 @@ pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
         return Err(anyhow::anyhow!("No schemas found to plan"));
     }
 
+    // A mistyped schema name would otherwise produce a plausible, empty plan
+    if for_plan_file {
+        for schema in &schemas {
+            if !schema_exists(&client, schema).await? {
+                anyhow::bail!("Schema '{schema}' does not exist in the database");
+            }
+        }
+    }
+
     let rows = query_plan_indexes(&client, &schemas).await?;
+    // Filter before ranking: with several criteria the scores depend on the candidate set
+    let (rows, bloat_counts) = filter.apply(rows);
+    if let Some(threshold) = filter.reindex_only_bloated {
+        eprintln!(
+            "Bloat filter (threshold {threshold}%): left out {} below the threshold and {} whose bloat cannot be estimated",
+            bloat_counts.below_threshold, bloat_counts.unknown
+        );
+    }
+    if for_plan_file {
+        let (rows, catalog) = eligible_rows(&client, rows).await?;
+        let items = plan_items(&rank_indexes(rows, &criteria), &catalog)?;
+        let mut plan = PlanFile {
+            format_version: FORMAT_VERSION,
+            plan_id: uuid::Uuid::new_v4().to_string(),
+            generated_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source: plan_source(&client, &conn_cfg).await?,
+            selection: PlanSelection {
+                schemas,
+                table: filter.table,
+                access_method: PLAN_ACCESS_METHOD.to_string(),
+                min_size_gb: filter.min_size_gb,
+                max_size_gb: filter.max_size_gb,
+                exclude_indexes: filter.exclude_indexes,
+                reindex_only_bloated: filter.reindex_only_bloated,
+                sort_by: criteria.iter().map(ToString::to_string).collect(),
+                bloat_method: BLOAT_METHOD.to_string(),
+            },
+            items,
+            sha256: String::new(),
+        };
+        plan.seal()?;
+        return write_plan_file(&plan, args.output.as_deref(), args.force);
+    }
+
     let ranked = rank_indexes(rows, &criteria);
 
     match &args.output {
@@ -420,16 +688,16 @@ pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
                 .with_context(|| format!("Failed to create output file: {}", path))?;
             let mut writer = std::io::BufWriter::new(file);
             match args.format {
-                PlanOutputFormat::Json => output_json(&ranked, &mut writer),
                 PlanOutputFormat::Csv => output_csv(&ranked, &mut writer),
+                PlanOutputFormat::Json | PlanOutputFormat::Plan => output_json(&ranked, &mut writer),
             }
         }
         None => {
             let stdout = std::io::stdout();
             let mut locked = stdout.lock();
             match args.format {
-                PlanOutputFormat::Json => output_json(&ranked, &mut locked),
                 PlanOutputFormat::Csv => output_csv(&ranked, &mut locked),
+                PlanOutputFormat::Json | PlanOutputFormat::Plan => output_json(&ranked, &mut locked),
             }
         }
     }
@@ -455,6 +723,11 @@ mod plan_config_key_tests {
             ssl_ca_cert: Some("c".into()),
             ssl_client_cert: Some("c".into()),
             ssl_client_key: Some("k".into()),
+            table: Some("t".into()),
+            min_size_gb: Some(0),
+            max_size_gb: Some(1),
+            exclude_indexes: Some("i".into()),
+            reindex_only_bloated: Some(20),
             sort_by: Some("bloat".into()),
             format: Some("json".into()),
             output: Some("o".into()),
@@ -500,10 +773,117 @@ mod plan_precedence_tests {
     }
 
     #[test]
+    fn typed_selection_flags_beat_the_file() {
+        let file = "format = \"plan\"\ntable = \"f\"\nmin-size-gb = 5\nmax-size-gb = 9\nexclude-indexes = \"f\"\nreindex-only-bloated = 50\n";
+        let a = merged(
+            &["--table", "t", "--min-size-gb", "0", "--max-size-gb", "1", "--exclude-indexes", "x", "--reindex-only-bloated", "0"],
+            file,
+        );
+        assert_eq!((a.table.as_deref(), a.exclude_indexes.as_deref()), (Some("t"), Some("x")));
+        assert_eq!((a.min_size_gb, a.max_size_gb, a.reindex_only_bloated), (Some(0), Some(1), Some(0)));
+        let b = merged(&[], file);
+        assert_eq!((b.min_size_gb, b.max_size_gb, b.reindex_only_bloated), (Some(5), Some(9), Some(50)));
+    }
+
+    #[test]
+    fn selection_keys_in_the_file_only_apply_to_a_plan_file() {
+        let a = merged(&["--format", "json"], "min-size-gb = 5\nexclude-indexes = \"x\"\ntable = \"t\"\n");
+        assert_eq!((a.min_size_gb, a.exclude_indexes, a.table), (None, None, None));
+    }
+
+    #[test]
     fn file_applies_when_nothing_is_typed() {
         let a = merged(&[], FILE);
         assert_eq!(a.sort_by, "size");
         assert_eq!(a.format, PlanOutputFormat::Csv);
         assert_eq!(a.sslmode, SslMode::Require);
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn row(table: &str, index: &str, size_bytes: i64, bloat: Option<f64>) -> PlanIndexInfo {
+        PlanIndexInfo {
+            rank: 0,
+            schema_name: "s".into(),
+            table_name: table.into(),
+            index_name: index.into(),
+            index_type: "btree".into(),
+            size_bytes,
+            size_pretty: "x".into(),
+            scan_count: 0,
+            last_scan: None,
+            estimated_bloat_percent: bloat,
+            last_idx_scan_epoch_secs: None,
+        }
+    }
+
+    const GB: i64 = 1 << 30;
+
+    fn rows() -> Vec<PlanIndexInfo> {
+        vec![
+            row("a", "small", 8192, Some(50.0)),
+            row("a", "one_gb", GB, Some(19.994)),
+            row("b", "two_gb", 2 * GB, Some(19.995)),
+            row("b", "unknown", 3 * GB, None),
+        ]
+    }
+
+    fn names(filter: SelectionFilter) -> Vec<String> {
+        filter.apply(rows()).0.into_iter().map(|r| r.index_name).collect()
+    }
+
+    #[test]
+    fn no_filter_keeps_everything_in_order() {
+        assert_eq!(names(SelectionFilter::default()), ["small", "one_gb", "two_gb", "unknown"]);
+    }
+
+    #[test]
+    fn size_range_includes_the_minimum_and_excludes_the_maximum() {
+        let filter = SelectionFilter { min_size_gb: Some(1), max_size_gb: Some(2), ..Default::default() };
+        assert_eq!(names(filter), ["one_gb"]);
+        let huge = SelectionFilter { max_size_gb: Some(u64::MAX), ..Default::default() };
+        assert_eq!(names(huge).len(), 4, "no overflow");
+    }
+
+    #[test]
+    fn table_and_exclusions() {
+        let filter = SelectionFilter {
+            table: Some("b".into()),
+            exclude_indexes: vec!["two_gb".into()],
+            ..Default::default()
+        };
+        assert_eq!(names(filter), ["unknown"]);
+    }
+
+    #[test]
+    fn bloat_filter_rounds_like_a_reindex_run_and_leaves_unknown_out() {
+        let filter = SelectionFilter { reindex_only_bloated: Some(20), ..Default::default() };
+        let (kept, counts) = filter.apply(rows());
+        let kept: Vec<_> = kept.iter().map(|r| r.index_name.as_str()).collect();
+        assert_eq!(kept, ["small", "two_gb"], "19.995 rounds to 20.00, 19.994 does not");
+        assert_eq!(counts, BloatFilterCounts { below_threshold: 1, unknown: 1 });
+
+        let zero = SelectionFilter { reindex_only_bloated: Some(0), ..Default::default() };
+        assert_eq!(zero.apply(rows()).1.unknown, 1, "unknown is not 0 percent");
+    }
+
+    /// The default `json` and `csv` output, byte for byte
+    #[test]
+    fn json_and_csv_output_are_unchanged() {
+        let mut ranked = vec![row("a", "x,y", 8192, Some(38.456)), row("b", "plain", 16384, None)];
+        ranked[0].rank = 1;
+        ranked[1].rank = 2;
+        ranked[1].last_scan = Some("2026-11-29T09:00:00Z".into());
+        ranked[1].last_idx_scan_epoch_secs = Some(1);
+
+        let mut json = Vec::new();
+        output_json(&ranked, &mut json).unwrap();
+        assert_eq!(String::from_utf8(json).unwrap(), include_str!("../tests/golden/plan.json"));
+        let mut csv = Vec::new();
+        output_csv(&ranked, &mut csv).unwrap();
+        assert_eq!(String::from_utf8(csv).unwrap(), include_str!("../tests/golden/plan.csv"));
     }
 }

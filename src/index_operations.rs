@@ -14,6 +14,16 @@ const REPLICA_LAG_BACKOFF_MS: u64 = 5_000;
 const REPLICA_LAG_WARN_INTERVAL_SECS: u64 = 60;
 const DEFAULT_REPLICA_LAG_WAIT_SECS: u64 = 1_800;
 
+/// Splits a comma-separated list of names, ignoring blanks around and between them
+pub fn parse_name_list(list: Option<&str>) -> Vec<String> {
+    list.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Check if an index name matches PostgreSQL's temporary concurrent reindex pattern
 /// This matches names like "_ccnew", "_ccnew1", "_ccnew2", etc.
 pub fn is_temporary_concurrent_reindex_index(index_name: &str) -> bool {
@@ -934,6 +944,7 @@ pub async fn worker_with_memory_table(
                         }
                         crate::types::ReindexStatus::Skipped
                         | crate::types::ReindexStatus::InvalidIndex
+                        | crate::types::ReindexStatus::SkippedPlanDrift
                         | crate::types::ReindexStatus::BelowBloatThreshold => {
                             crate::state::ReindexState::Skipped
                         }
@@ -973,6 +984,7 @@ pub async fn worker_with_memory_table(
                         }
                         crate::types::ReindexStatus::Skipped
                         | crate::types::ReindexStatus::InvalidIndex
+                        | crate::types::ReindexStatus::SkippedPlanDrift
                         | crate::types::ReindexStatus::BelowBloatThreshold => {
                             memory_table
                                 .release_index_and_mark_skipped(
@@ -1084,6 +1096,9 @@ pub async fn reindex_index_with_memory_table(
     connection_string: Option<String>,
     worker_config: Option<WorkerConfig>,
 ) -> Result<crate::types::ReindexStatus> {
+    let plan = worker_config.as_ref().and_then(|c| c.plan.clone());
+    let plan_id = plan.as_ref().map(|p| p.plan_id.clone());
+
     logger.log_index_start(
         worker_id,
         0, // We don't know total count in this context
@@ -1099,6 +1114,34 @@ pub async fn reindex_index_with_memory_table(
             index_info.schema_name, index_info.index_name
         ),
     );
+
+    // `apply` compared the whole plan with the catalog before starting, but this index may have
+    // been dropped or replaced since. Checking again here, just before the rebuild, is what
+    // keeps a primary key or unique index from ever being rebuilt through a plan.
+    if let Some(plan) = &plan
+        && let Some(reason) = plan.drift_of(&client, &index_info).await?
+    {
+        logger.log(
+            logging::LogLevel::Warning,
+            &format!(
+                "Skipping {}.{}, which no longer matches the plan: {}",
+                index_info.schema_name, index_info.index_name, reason
+            ),
+        );
+        let index_data = crate::save::IndexData {
+            schema_name: index_info.schema_name.clone(),
+            index_name: index_info.index_name.clone(),
+            index_type: user_index_type.to_string(),
+            reindex_status: crate::types::ReindexStatus::SkippedPlanDrift,
+            before_size: None,
+            after_size: None,
+            size_change: None,
+            reindex_duration: None,
+            plan_id: plan_id.clone(),
+        };
+        crate::save::save_index_info(&client, &index_data).await?;
+        return Ok(crate::types::ReindexStatus::SkippedPlanDrift);
+    }
 
     // Get before size
     let before_size =
@@ -1139,6 +1182,7 @@ pub async fn reindex_index_with_memory_table(
             after_size: None,
             size_change: None,
             reindex_duration: None,
+            plan_id: plan_id.clone(),
         };
         crate::save::save_index_info(&client, &index_data).await?;
         return Ok(crate::types::ReindexStatus::InvalidIndex);
@@ -1167,6 +1211,7 @@ pub async fn reindex_index_with_memory_table(
                 after_size: None,
                 size_change: None,
                 reindex_duration: None,
+                plan_id: plan_id.clone(),
             };
             crate::save::save_index_info(&client, &index_data).await?;
             return Ok(crate::types::ReindexStatus::BelowBloatThreshold);
@@ -1208,6 +1253,7 @@ pub async fn reindex_index_with_memory_table(
             after_size: None,
             size_change: None,
             reindex_duration: None,
+            plan_id: plan_id.clone(),
         };
         crate::save::save_index_info(&client, &index_data).await?;
         return Ok(crate::types::ReindexStatus::Skipped);
@@ -1266,6 +1312,7 @@ pub async fn reindex_index_with_memory_table(
                         after_size: None,
                         size_change: None,
                         reindex_duration: Some(((duration.as_secs_f64() * 10.0).round() / 10.0) as f32),
+                        plan_id: plan_id.clone(),
                     };
                     crate::save::save_index_info(&current_client, &index_data).await?;
                     
@@ -1375,6 +1422,7 @@ pub async fn reindex_index_with_memory_table(
                         after_size: None,
                         size_change: None,
                         reindex_duration: Some(((duration.as_secs_f64() * 10.0).round() / 10.0) as f32),
+                        plan_id: plan_id.clone(),
                     };
                     crate::save::save_index_info(&current_client, &index_data).await?;
                     
@@ -1422,6 +1470,7 @@ pub async fn reindex_index_with_memory_table(
             after_size: Some(after_size),
             size_change: Some(((percentage_reduction * 10.0).round() / 10.0) as f32),
             reindex_duration: Some(((duration.as_secs_f64() * 10.0).round() / 10.0) as f32),
+            plan_id: plan_id.clone(),
         };
         crate::save::save_index_info(&client, &index_data).await?;
         return Ok(crate::types::ReindexStatus::ValidationFailed);
@@ -1452,6 +1501,7 @@ pub async fn reindex_index_with_memory_table(
         after_size: Some(after_size),
         size_change: Some(percentage_reduction as f32),
         reindex_duration: Some(((duration.as_secs_f64() * 10.0).round() / 10.0) as f32),
+        plan_id: plan_id.clone(),
     };
     crate::save::save_index_info(&client, &index_data).await?;
 
@@ -1496,8 +1546,9 @@ pub async fn clean_orphaned_ccnew_index(
     }
 
     let drop_sql = format!(
-        "DROP INDEX IF EXISTS \"{}\".\"{}\"",
-        schema_name, index_name
+        "DROP INDEX IF EXISTS {}.{}",
+        quote_ident(schema_name),
+        quote_ident(index_name)
     );
 
     logger.log(
@@ -1559,6 +1610,7 @@ pub async fn save_excluded_indexes_to_logbook(
                 after_size: None,
                 size_change: None,
                 reindex_duration: None,
+                plan_id: None,
             };
 
             if let Err(e) = crate::save::save_index_info(client, &index_data).await {
