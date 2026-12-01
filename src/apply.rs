@@ -379,7 +379,7 @@ struct VerifiedPlan {
 }
 
 /// Step 1: checksum, expectations and age. Runs before any connection is made.
-fn verify_plan(plan: PlanFile, args: &ApplyArgs, now: chrono::DateTime<chrono::Utc>) -> Result<VerifiedPlan> {
+fn verify_plan(plan: PlanFile, args: &ApplyArgs, now: jiff::Timestamp) -> Result<VerifiedPlan> {
     // Always computed from the content. The sha256 written in the file proves nothing about
     // what was approved: an edit can leave it in place.
     let actual = plan.content_sha256()?;
@@ -625,7 +625,7 @@ pub async fn run_apply(
     validation::validate_arguments(None, args.maintenance_work_mem_gb, 0, 0)?;
 
     // 1. Offline checks, before any connection
-    let verified = verify_plan(PlanFile::read(&args.plan)?, &args, chrono::Utc::now())?;
+    let verified = verify_plan(PlanFile::read(&args.plan)?, &args, jiff::Timestamp::now())?;
 
     let logger = Arc::new(Logger::new(args.log_file.clone(), args.silence_mode, args.log_format));
     let warn = |message: &str| {
@@ -901,8 +901,8 @@ mod tests {
 
     // --- offline verification -------------------------------------------------
 
-    fn now_for(plan: &PlanFile) -> chrono::DateTime<chrono::Utc> {
-        plan.generated_at().unwrap() + chrono::Duration::hours(1)
+    fn now_for(plan: &PlanFile) -> jiff::Timestamp {
+        plan.generated_at().unwrap() + jiff::SignedDuration::from_hours(1)
     }
 
     fn verify(plan: PlanFile, argv: &[&str]) -> Result<VerifiedPlan> {
@@ -966,7 +966,7 @@ mod tests {
         assert!(verify(one_item_plan(), &["--expect-plan-id", &id]).is_ok());
 
         let old = one_item_plan();
-        let now = old.generated_at().unwrap() + chrono::Duration::hours(169);
+        let now = old.generated_at().unwrap() + jiff::SignedDuration::from_hours(169);
         assert!(verify_plan(old.clone(), &parse(&[]).0, now).is_err());
         assert!(verify_plan(old.clone(), &parse(&["--max-plan-age-hours", "169"]).0, now).is_ok());
         assert!(verify_plan(old, &parse(&["--max-plan-age-hours", "0"]).0, now).is_ok());

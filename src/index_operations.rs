@@ -1480,7 +1480,7 @@ pub async fn reindex_index_with_memory_table(
     if comment {
         let comment_text = format!(
             "Reindexed by pg-reindexer at {}",
-            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+            jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC")
         );
         let comment_sql = build_comment_sql(&index_info.schema_name, &index_info.index_name, &comment_text);
         if let Err(e) = client.execute(&comment_sql, &[]).await {

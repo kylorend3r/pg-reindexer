@@ -659,7 +659,7 @@ pub async fn run_plan(
         let mut plan = PlanFile {
             format_version: FORMAT_VERSION,
             plan_id: uuid::Uuid::new_v4().to_string(),
-            generated_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            generated_at: jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             source: plan_source(&client, &conn_cfg).await?,
             selection: PlanSelection {
