@@ -16,5 +16,6 @@ pub mod state;
 pub mod types;
 pub mod pipeline;
 pub mod plan;
+pub mod plan_file;
 pub mod validation;
 
