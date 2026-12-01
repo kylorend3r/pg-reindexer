@@ -14,6 +14,7 @@ pub mod save;
 pub mod schema;
 pub mod state;
 pub mod types;
+pub mod pipeline;
 pub mod plan;
 pub mod validation;
 
