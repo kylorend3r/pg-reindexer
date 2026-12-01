@@ -1,6 +1,7 @@
 // Library crate for pg-reindexer
 // This allows integration tests to access the modules
 
+pub mod apply;
 pub mod checks;
 pub mod config;
 pub mod connection;

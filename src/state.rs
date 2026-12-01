@@ -52,6 +52,19 @@ pub async fn initialize_state_table(
 
     // Insert or update indexes
     for index in indexes {
+        // An unfinished row left by `apply` is replaced, so that it becomes a row of this run.
+        // (to_jsonb works whether or not the plan_id column exists.)
+        client
+            .execute(
+                "DELETE FROM reindexer.reindex_state s
+                 WHERE schema_name = $1 AND index_name = $2
+                   AND state NOT IN ('completed', 'skipped')
+                   AND to_jsonb(s) ->> 'plan_id' IS NOT NULL",
+                &[&index.schema_name, &index.index_name],
+            )
+            .await
+            .context("Failed to replace saved plan progress")?;
+
         let query = r#"
             INSERT INTO reindexer.reindex_state (schema_name, table_name, index_name, index_type, state, session_id)
             VALUES ($1, $2, $3, $4, 'pending', $5)
@@ -197,9 +210,9 @@ pub async fn clear_schemas_state(client: &Client, schema_names: &[String]) -> Re
 /// Check if there are any pending indexes in the state table
 pub async fn has_pending_indexes(client: &Client, session_id: Option<&str>) -> Result<bool> {
     let query = if session_id.is_some() {
-        "SELECT COUNT(*) FROM reindexer.reindex_state WHERE session_id = $1 AND state IN ('pending', 'failed', 'in_progress')"
+        "SELECT COUNT(*) FROM reindexer.reindex_state s WHERE session_id = $1 AND state IN ('pending', 'failed', 'in_progress') AND to_jsonb(s) ->> 'plan_id' IS NULL"
     } else {
-        "SELECT COUNT(*) FROM reindexer.reindex_state WHERE state IN ('pending', 'failed', 'in_progress')"
+        "SELECT COUNT(*) FROM reindexer.reindex_state s WHERE state IN ('pending', 'failed', 'in_progress') AND to_jsonb(s) ->> 'plan_id' IS NULL"
     };
 
     let rows = if let Some(sid) = session_id {
@@ -227,8 +240,9 @@ pub async fn load_pending_indexes(
     let query = if table_name.is_some() {
         r#"
         SELECT schema_name, table_name, index_name, index_type
-        FROM reindexer.reindex_state
-        WHERE schema_name = $1 
+        FROM reindexer.reindex_state s
+        WHERE to_jsonb(s) ->> 'plan_id' IS NULL
+        AND schema_name = $1 
         AND table_name = $2
         AND state NOT IN ('completed', 'skipped')
         ORDER BY id
@@ -236,8 +250,9 @@ pub async fn load_pending_indexes(
     } else {
         r#"
         SELECT schema_name, table_name, index_name, index_type
-        FROM reindexer.reindex_state
-        WHERE schema_name = $1 
+        FROM reindexer.reindex_state s
+        WHERE to_jsonb(s) ->> 'plan_id' IS NULL
+        AND schema_name = $1 
         AND state NOT IN ('completed', 'skipped')
         ORDER BY id
         "#
@@ -279,6 +294,152 @@ pub async fn load_pending_indexes_for_schemas(
     }
     
     Ok(all_indexes)
+}
+
+// ---------------------------------------------------------------------------
+// Saved progress of `apply`. Rows carry the plan id; reindex runs never resume them.
+// ---------------------------------------------------------------------------
+
+/// One saved row of a plan: which index, and whether it is finished
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanProgress {
+    pub schema_name: String,
+    pub index_name: String,
+    pub finished: bool,
+}
+
+async fn state_table_exists(client: &Client) -> Result<bool> {
+    Ok(client
+        .query_one("SELECT to_regclass('reindexer.reindex_state') IS NOT NULL", &[])
+        .await
+        .context("Failed to check for the reindex state table")?
+        .get(0))
+}
+
+/// The saved rows of `plan_id`. Read-only, and empty when there is no state table yet.
+pub async fn plan_progress(client: &Client, plan_id: &str) -> Result<Vec<PlanProgress>> {
+    if !state_table_exists(client).await? {
+        return Ok(Vec::new());
+    }
+    Ok(client
+        .query(
+            "SELECT schema_name::text, index_name::text, state IN ('completed', 'skipped')
+             FROM reindexer.reindex_state s WHERE to_jsonb(s) ->> 'plan_id' = $1",
+            &[&plan_id],
+        )
+        .await
+        .context("Failed to read saved plan progress")?
+        .iter()
+        .map(|row| PlanProgress {
+            schema_name: row.get(0),
+            index_name: row.get(1),
+            finished: row.get(2),
+        })
+        .collect())
+}
+
+/// Plans that have unfinished rows. Read-only.
+pub async fn unfinished_plan_ids(client: &Client) -> Result<Vec<String>> {
+    if !state_table_exists(client).await? {
+        return Ok(Vec::new());
+    }
+    Ok(client
+        .query(
+            "SELECT DISTINCT to_jsonb(s) ->> 'plan_id' FROM reindexer.reindex_state s
+             WHERE to_jsonb(s) ->> 'plan_id' IS NOT NULL AND state NOT IN ('completed', 'skipped')
+             ORDER BY 1",
+            &[],
+        )
+        .await
+        .context("Failed to read saved plan progress")?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+/// Saves the starting state of an `apply` run, in one transaction. Unlike a reindex run it
+/// touches only the rows of this plan and of the indexes it is about to process.
+///
+/// Without `resume`, the plan starts over: its old rows go and each of `indexes` becomes a
+/// pending row. With `resume`, its unfinished rows become pending again, and those in
+/// `drifted` are closed as skipped.
+pub async fn initialize_plan_state(
+    client: &Client,
+    plan_id: &str,
+    session_id: &str,
+    indexes: &[IndexInfo],
+    drifted: &[(String, String)],
+    resume: bool,
+) -> Result<()> {
+    client.batch_execute("BEGIN").await.context("Failed to start saving plan state")?;
+    let result = write_plan_state(client, plan_id, session_id, indexes, drifted, resume).await;
+    let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    let ended = client.batch_execute(end).await;
+    result?;
+    ended.context("Failed to save plan state")
+}
+
+async fn write_plan_state(
+    client: &Client,
+    plan_id: &str,
+    session_id: &str,
+    indexes: &[IndexInfo],
+    drifted: &[(String, String)],
+    resume: bool,
+) -> Result<()> {
+    if resume {
+        for (schema_name, index_name) in drifted {
+            client
+                .execute(
+                    "UPDATE reindexer.reindex_state SET state = 'skipped', updated_at = CURRENT_TIMESTAMP
+                     WHERE plan_id = $1 AND schema_name = $2 AND index_name = $3",
+                    &[&plan_id, schema_name, index_name],
+                )
+                .await
+                .context("Failed to close the state of a drifted index")?;
+        }
+        client
+            .execute(
+                "UPDATE reindexer.reindex_state
+                 SET state = 'pending', session_id = $2, updated_at = CURRENT_TIMESTAMP
+                 WHERE plan_id = $1 AND state NOT IN ('completed', 'skipped')",
+                &[&plan_id, &session_id],
+            )
+            .await
+            .context("Failed to resume plan state")?;
+        return Ok(());
+    }
+
+    client
+        .execute("DELETE FROM reindexer.reindex_state WHERE plan_id = $1", &[&plan_id])
+        .await
+        .context("Failed to clear the plan's earlier state")?;
+    for index in indexes {
+        client
+            .execute(
+                "INSERT INTO reindexer.reindex_state
+                     (schema_name, table_name, index_name, index_type, state, session_id, plan_id)
+                 VALUES ($1, $2, $3, $4, 'pending', $5, $6)
+                 ON CONFLICT (schema_name, index_name) DO UPDATE SET
+                     table_name = EXCLUDED.table_name,
+                     index_type = EXCLUDED.index_type,
+                     state = 'pending',
+                     session_id = EXCLUDED.session_id,
+                     plan_id = EXCLUDED.plan_id,
+                     updated_at = CURRENT_TIMESTAMP",
+                &[
+                    &index.schema_name,
+                    &index.table_name,
+                    &index.index_name,
+                    &index.index_type,
+                    &session_id,
+                    &plan_id,
+                ],
+            )
+            .await
+            .context("Failed to save plan state")?;
+    }
+    Ok(())
 }
 
 /// Resume manager for handling resume logic and session initialization

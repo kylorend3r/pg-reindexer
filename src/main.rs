@@ -1,4 +1,5 @@
 use pg_reindexer::connection::{create_connection_ssl, ConnectionConfig};
+use pg_reindexer::apply::ApplyArgs;
 use pg_reindexer::plan::PlanArgs;
 use pg_reindexer::types::{IndexFilterType, LogFormat, LogStatement, LongTransactionAction, SslMode};
 use pg_reindexer::pipeline::{dry_run_long_transaction_report, run_pipeline, ExecutionSettings, PipelineSettings};
@@ -11,6 +12,8 @@ use std::path::Path;
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Reindex exactly what a plan file lists, after checking the database still matches it
+    Apply(Box<ApplyArgs>),
     /// Generate a ranked index worklist without modifying the database
     Plan(PlanArgs),
 }
@@ -752,6 +755,13 @@ async fn main() -> Result<()> {
     }
 
     // Dispatch subcommands before the reindex flow
+    if let Some(Commands::Apply(apply_args)) = args.subcommand {
+        let apply_matches = matches
+            .subcommand_matches("apply")
+            .context("missing arguments for the apply subcommand")?;
+        return pg_reindexer::apply::run_apply(*apply_args, apply_matches, &flags_before_subcommand(&matches))
+            .await;
+    }
     if let Some(Commands::Plan(plan_args)) = args.subcommand {
         let plan_matches = matches
             .subcommand_matches("plan")
@@ -1405,6 +1415,7 @@ async fn process_database(
         bloat_threshold: args.reindex_only_bloated,
         index_type: args.index_type,
         session_id,
+        plan: None,
     };
     run_pipeline(client, connection_config, indexes, settings, logger_arc).await
 }

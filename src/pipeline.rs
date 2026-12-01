@@ -4,8 +4,9 @@
 
 use crate::config::{DEFAULT_LONG_TRANSACTION_WAIT_SECS, DEFAULT_MAX_TRANSACTION_AGE_SECS};
 use crate::connection::{create_connection_ssl, set_session_parameters, ConnectionConfig};
-use crate::types::{IndexFilterType, IndexInfo, LogStatement, LongTransactionAction};
-use crate::{logging, memory_table, orchestrator, schema, state};
+use crate::drift::PlanRun;
+use crate::types::{IndexFilterType, IndexInfo, LogStatement, LongTransactionAction, ReindexStatus};
+use crate::{logging, memory_table, orchestrator, save, schema, state};
 use anyhow::{Context, Result};
 use std::{collections::HashSet, sync::Arc};
 use tokio::signal;
@@ -51,6 +52,20 @@ pub struct PipelineSettings {
     pub bloat_threshold: Option<u8>,
     pub index_type: IndexFilterType,
     pub session_id: Option<String>,
+    /// Set when the list comes from a plan file
+    pub plan: Option<PlanPipeline>,
+}
+
+/// The extra work of a run that executes a plan file
+#[derive(Debug)]
+pub struct PlanPipeline {
+    pub run: Arc<PlanRun>,
+    /// `(schema, index)` of the plan items left out because the database no longer matches
+    pub drifted: Vec<(String, String)>,
+    /// The checksum of the content being run, when a modified plan was explicitly allowed
+    pub modified_sha256: Option<String>,
+    /// Leftover `_ccnew` indexes for `--clean-orphaned-indexes`; a plan never lists them
+    pub orphan_candidates: Vec<IndexInfo>,
 }
 
 /// Reindexes `indexes` in the order given: exclusion filter, state tracking, long-transaction
@@ -110,10 +125,13 @@ pub async fn run_pipeline(
         Ok(_) => {
             logger_arc.log(logging::LogLevel::Success, "Schema check passed.");
         }
+        Err(e) if settings.plan.is_some() => {
+            return Err(e.context("apply needs the reindexer.reindex_logbook table with its plan_id column"));
+        }
         Err(e) => {
             logger_arc.log(
                 logging::LogLevel::Warning,
-                &format!("Failed to create reindex_logbook table: {}", e),
+                &format!("Failed to create or upgrade the reindex_logbook table: {:#}", e),
             );
         }
     }
@@ -127,10 +145,13 @@ pub async fn run_pipeline(
         Ok(_) => {
             logger_arc.log(logging::LogLevel::Success, "Reindex state table created/verified.");
         }
+        Err(e) if settings.plan.is_some() => {
+            return Err(e.context("apply needs the reindexer.reindex_state table with its plan_id column"));
+        }
         Err(e) => {
             logger_arc.log(
                 logging::LogLevel::Warning,
-                &format!("Failed to create reindex_state table: {}", e),
+                &format!("Failed to create or upgrade the reindex_state table: {:#}", e),
             );
         }
     }
@@ -183,8 +204,12 @@ pub async fn run_pipeline(
     );
 
     // Clean orphaned _ccnew indexes if requested
+    let orphan_candidates = settings
+        .plan
+        .as_ref()
+        .map_or(indexes.as_slice(), |plan| plan.orphan_candidates.as_slice());
     orchestrator
-        .clean_orphaned_indexes(&indexes, execution.clean_orphaned_indexes)
+        .clean_orphaned_indexes(orphan_candidates, execution.clean_orphaned_indexes)
         .await?;
 
     // Process excluded indexes and filter indexes
@@ -217,10 +242,24 @@ pub async fn run_pipeline(
         );
     }
 
-    // Initialize state table if needed
-    orchestrator
-        .initialize_state_if_needed(execution.resume, &filtered_indexes, settings.session_id.as_deref())
+    if let Some(plan) = &settings.plan {
+        let session_id = settings.session_id.as_deref().context("a plan run needs a session id")?;
+        // Resume and the audit trail depend on these rows, so a failure stops the run
+        state::initialize_plan_state(
+            orchestrator.client(),
+            &plan.run.plan_id,
+            session_id,
+            &filtered_indexes,
+            &plan.drifted,
+            execution.resume,
+        )
         .await?;
+        record_plan_events(orchestrator.client(), plan, settings.index_type).await?;
+    } else {
+        orchestrator
+            .initialize_state_if_needed(execution.resume, &filtered_indexes, settings.session_id.as_deref())
+            .await?;
+    }
 
     // Re-initialize memory table with filtered indexes
     memory_table
@@ -325,7 +364,10 @@ pub async fn run_pipeline(
 
     // Preflight long-transaction check: once, before any worker starts
     let long_txn_cache = Arc::new(crate::checks::LongTxnCache::new());
-    long_transaction_preflight(orchestrator.client(), execution, &logger_arc, &cancel_rx, &long_txn_cache).await?;
+    // A plan whose every entry drifted has nothing to wait for
+    if !(settings.plan.is_some() && filtered_indexes.is_empty()) {
+        long_transaction_preflight(orchestrator.client(), execution, &logger_arc, &cancel_rx, &long_txn_cache).await?;
+    }
 
     // Create worker configuration
     let worker_config = orchestrator::WorkerConfig {
@@ -354,6 +396,7 @@ pub async fn run_pipeline(
         long_txn_action: execution.long_transaction_action.unwrap_or_default(),
         long_txn_wait_secs: execution.long_transaction_wait_secs.unwrap_or(DEFAULT_LONG_TRANSACTION_WAIT_SECS),
         long_txn_cache: long_txn_cache.clone(),
+        plan: settings.plan.as_ref().map(|plan| plan.run.clone()),
     };
 
     // Create and spawn worker tasks
@@ -420,12 +463,17 @@ pub async fn run_pipeline(
             }
         }
 
+        let how_to_resume = if settings.plan.is_some() {
+            "'apply --resume' with the same plan file"
+        } else {
+            "--resume flag"
+        };
         if !execution.silence_mode {
-            println!("\n⚠️  Reindexing cancelled. Progress has been saved. Use --resume flag to continue.");
+            println!("\n⚠️  Reindexing cancelled. Progress has been saved. Use {} to continue.", how_to_resume);
         }
         logger_arc.log(
             logging::LogLevel::Warning,
-            "Reindexing cancelled by user. Use --resume flag to continue from where it left off.",
+            &format!("Reindexing cancelled by user. Use {} to continue from where it left off.", how_to_resume),
         );
     }
 
@@ -476,6 +524,34 @@ pub async fn run_pipeline(
         ));
     }
 
+    Ok(())
+}
+
+/// Writes the logbook rows that come from the plan itself: an accepted modification, and the
+/// entries left out because of drift
+async fn record_plan_events(
+    client: &Client,
+    plan: &PlanPipeline,
+    index_type: IndexFilterType,
+) -> Result<()> {
+    let row = |schema_name: &str, index_name: &str, reindex_status| save::IndexData {
+        schema_name: schema_name.to_string(),
+        index_name: index_name.to_string(),
+        index_type: index_type.to_string(),
+        reindex_status,
+        before_size: None,
+        after_size: None,
+        size_change: None,
+        reindex_duration: None,
+        plan_id: Some(plan.run.plan_id.clone()),
+    };
+    if plan.modified_sha256.is_some() {
+        // About the whole run, not one index
+        save::save_index_info(client, &row("*", "*", ReindexStatus::PlanOverride)).await?;
+    }
+    for (schema_name, index_name) in &plan.drifted {
+        save::save_index_info(client, &row(schema_name, index_name, ReindexStatus::SkippedPlanDrift)).await?;
+    }
     Ok(())
 }
 

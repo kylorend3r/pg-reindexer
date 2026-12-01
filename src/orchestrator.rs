@@ -100,6 +100,8 @@ pub struct WorkerConfig {
     pub long_txn_wait_secs: u64,
     /// Shared by all workers so they do not each query pg_stat_activity for every index
     pub long_txn_cache: std::sync::Arc<crate::checks::LongTxnCache>,
+    /// Set by `apply`: tags logbook rows and re-checks each index against the plan
+    pub plan: Option<Arc<crate::drift::PlanRun>>,
 }
 
 /// Orchestrator for managing reindexing operations

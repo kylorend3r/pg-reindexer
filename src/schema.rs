@@ -34,6 +34,33 @@ pub async fn create_index_info_table(client: &Client) -> Result<()> {
         .await
         .context("Failed to create reindex_logbook table")?;
 
+    add_plan_id_column(client, "reindex_logbook").await
+}
+
+/// Adds the nullable `plan_id` column to one of the tool's own tables if it is missing. This is
+/// how tables made by earlier releases are upgraded. The catalog is checked first because
+/// `ALTER TABLE` takes an exclusive lock and needs ownership even when it has nothing to do.
+async fn add_plan_id_column(client: &Client, table: &str) -> Result<()> {
+    let present: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute
+                            WHERE attrelid = to_regclass('reindexer.' || $1::text)
+                              AND attname = 'plan_id' AND NOT attisdropped)",
+            &[&table],
+        )
+        .await
+        .with_context(|| format!("Failed to inspect reindexer.{table}"))?
+        .get(0);
+    if !present {
+        // `table` is one of two constants in this module
+        client
+            .execute(
+                &format!("ALTER TABLE reindexer.{table} ADD COLUMN IF NOT EXISTS plan_id TEXT"),
+                &[],
+            )
+            .await
+            .with_context(|| format!("Failed to add the plan_id column to reindexer.{table}"))?;
+    }
     Ok(())
 }
 
@@ -93,7 +120,7 @@ pub async fn create_reindex_state_table(client: &Client) -> Result<()> {
         .await
         .context("Failed to create session_id index on reindex_state")?;
 
-    Ok(())
+    add_plan_id_column(client, "reindex_state").await
 }
 
 /// Check if a schema exists in the database

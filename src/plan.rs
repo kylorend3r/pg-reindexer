@@ -156,6 +156,7 @@ fn load_plan_config(path: &str) -> Result<PlanConfig> {
     let known: Vec<&str> = crate::config::CONFIG_FILE_KEYS
         .iter()
         .chain(PLAN_CONFIG_KEYS.iter())
+        .chain(crate::config::APPLY_CONFIG_KEYS.iter())
         .copied()
         .collect();
     for unknown in crate::config::find_unknown_config_keys(&content, &known) {

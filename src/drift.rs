@@ -5,6 +5,7 @@
 
 use crate::index_operations::is_temporary_concurrent_reindex_index;
 use crate::plan_file::{PlanItem, PLAN_ACCESS_METHOD};
+use crate::types::IndexInfo;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use tokio_postgres::Client;
@@ -160,6 +161,40 @@ pub async fn fetch_catalog_indexes(client: &Client, wanted: &[(&str, &str)]) -> 
         found.insert((index.schema.clone(), index.index.clone()), index);
     }
     Ok(found)
+}
+
+/// What the workers of an `apply` run need to know about the plan
+#[derive(Debug)]
+pub struct PlanRun {
+    pub plan_id: String,
+    expected: HashMap<(String, String), PlanItem>,
+}
+
+impl PlanRun {
+    pub fn new(plan_id: &str, items: &[PlanItem]) -> Self {
+        Self {
+            plan_id: plan_id.to_string(),
+            expected: items
+                .iter()
+                .map(|item| ((item.schema.clone(), item.index.clone()), item.clone()))
+                .collect(),
+        }
+    }
+
+    /// Re-checks one index immediately before it is rebuilt. `Some` is the reason to skip it.
+    /// An invalid index returns `None`: the worker's own validity check records it.
+    pub async fn drift_of(&self, client: &Client, index: &IndexInfo) -> Result<Option<String>> {
+        let key = (index.schema_name.clone(), index.index_name.clone());
+        let Some(item) = self.expected.get(&key) else {
+            return Ok(Some("it is not in the plan".into()));
+        };
+        let current =
+            fetch_catalog_indexes(client, &[(&index.schema_name, &index.index_name)]).await?;
+        Ok(match classify(item, current.get(&key)) {
+            Decision::Drift(reason) => Some(reason),
+            Decision::Run { .. } | Decision::Invalid => None,
+        })
+    }
 }
 
 #[cfg(test)]

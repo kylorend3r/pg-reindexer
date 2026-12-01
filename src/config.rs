@@ -93,6 +93,10 @@ pub const CONFIG_FILE_KEYS: &[&str] = &[
     "long-transaction-wait-secs",
 ];
 
+/// Top-level keys only `apply` reads. A unit test in `apply.rs` keeps this list in sync with
+/// `ApplyConfig`.
+pub const APPLY_CONFIG_KEYS: &[&str] = &["max-plan-age-hours", "on-drift"];
+
 /// A top-level key in a configuration file that no known setting uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownConfigKey {
