@@ -8,13 +8,13 @@ use crate::checks::{LongTransactionStop, LONG_TXN_EXIT_CODE};
 use crate::config::APPLY_CONFIG_KEYS;
 use crate::connection::{create_connection_ssl, get_system_identifier, ConnectionConfig};
 use crate::drift::{classify, fetch_catalog_indexes, CatalogMap, Decision, PlanRun};
-use crate::index_operations::is_temporary_concurrent_reindex_index;
+use crate::index_operations::{is_temporary_concurrent_reindex_index, preview_bloat_filter};
 use crate::logging::{LogLevel, Logger};
 use crate::pipeline::{
     dry_run_long_transaction_report, run_pipeline, ExecutionSettings, PipelineSettings,
     PlanPipeline,
 };
-use crate::plan_file::{PlanFile, PlanItem};
+use crate::plan_file::{PlanFile, PlanItem, BLOAT_METHOD};
 use crate::types::{IndexFilterType, IndexInfo, LogFormat, LogStatement, LongTransactionAction, SslMode};
 use crate::{queries, state, validation};
 use anyhow::{Context, Result};
@@ -401,6 +401,15 @@ fn verify_plan(plan: PlanFile, args: &ApplyArgs, now: chrono::DateTime<chrono::U
     {
         anyhow::bail!("--expect-sha256 mismatch: expected {expected}, the plan's content is {actual}");
     }
+    // apply compares current bloat with the plan's threshold, which only means something with
+    // the estimator the threshold was chosen for
+    if plan.selection.reindex_only_bloated.is_some() && plan.selection.bloat_method != BLOAT_METHOD {
+        anyhow::bail!(
+            "The plan has a bloat threshold for the estimator '{}', which this build does not have \
+             (it uses '{BLOAT_METHOD}'). Make a new plan.",
+            plan.selection.bloat_method
+        );
+    }
     plan.check_age(now, args.max_plan_age_hours)?;
     Ok(VerifiedPlan { plan, modified_sha256: modified.then_some(actual) })
 }
@@ -750,13 +759,19 @@ async fn apply_verified_plan(args: &ApplyArgs, verified: VerifiedPlan, logger: A
                 &format!("A real run would drop the orphaned index {}.{}", orphan.schema_name, orphan.index_name),
             );
         }
-        logger.log_dry_run(&report.to_rebuild, args.concurrently, args.tablespace.as_deref(), args.comment);
+        // The same bloat decision the workers would make, so the preview lists what would run
+        let to_rebuild = match plan.selection.reindex_only_bloated {
+            Some(threshold) => preview_bloat_filter(&client, report.to_rebuild, threshold, &logger)
+                .await
+                .context("Failed to apply the plan's bloat threshold for the dry run")?,
+            None => report.to_rebuild,
+        };
+        logger.log_dry_run(&to_rebuild, args.concurrently, args.tablespace.as_deref(), args.comment);
         dry_run_long_transaction_report(&client, &execution, &logger).await;
         return Ok(());
     }
 
-    // 4. Run what is left through the same pipeline as a reindex run. The bloat filter of the
-    // plan is deliberately not applied again: the reviewed list is what runs.
+    // 4. Run what is left through the same pipeline as a reindex run
     let schemas: Vec<String> = items
         .iter()
         .map(|i| i.schema.clone())
@@ -768,7 +783,8 @@ async fn apply_verified_plan(args: &ApplyArgs, verified: VerifiedPlan, logger: A
         schemas,
         table: None,
         excluded_indexes: HashSet::new(),
-        bloat_threshold: None,
+        // Each worker checks again just before the rebuild, as in a reindex run
+        bloat_threshold: plan.selection.reindex_only_bloated,
         index_type: IndexFilterType::Btree,
         session_id: Some(state::generate_session_id()),
         plan: Some(PlanPipeline {
@@ -925,6 +941,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(message.contains("--expect-sha256 mismatch"), "{message}");
+    }
+
+    #[test]
+    fn a_bloat_threshold_needs_the_estimator_it_was_chosen_for() {
+        let mut other = one_item_plan();
+        other.selection.bloat_method = "pgstatindex_v1".into();
+        other.seal().unwrap();
+        assert!(other.selection.reindex_only_bloated.is_some());
+        let message = verify(other.clone(), &[]).unwrap_err().to_string();
+        assert!(message.contains("pgstatindex_v1"), "{message}");
+
+        // Without a threshold nothing is compared, so the method does not matter
+        other.selection.reindex_only_bloated = None;
+        other.seal().unwrap();
+        assert!(verify(other, &[]).is_ok());
     }
 
     #[test]

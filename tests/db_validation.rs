@@ -2986,3 +2986,65 @@ async fn test_plan_apply_permissions_dry_run_and_table_upgrade() -> Result<()> {
     assert_eq!((old_rows, new_rows, kept_state), (1, 1, 1), "old rows are kept, other schemas' state too");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_plan_apply_skips_indexes_that_dropped_below_the_bloat_threshold() -> Result<()> {
+    let client = create_test_connection().await?;
+    ensure_tool_tables(&client).await?;
+    let schema = "pa_rebloat";
+    drop_test_schema(&client, schema).await?;
+    create_test_schema(&client, schema).await?;
+    for table in ["still", "rebuilt", "emptied"] {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {schema}.{table} AS SELECT g AS id FROM generate_series(1, 100000) g;
+                 CREATE INDEX idx_{table} ON {schema}.{table} (id);
+                 DELETE FROM {schema}.{table} WHERE id % 10 <> 0"
+            ))
+            .await?;
+        // VACUUM cannot share a multi-statement batch
+        client.batch_execute(&format!("VACUUM ANALYZE {schema}.{table}")).await?;
+    }
+    let dir = PlanDir::new()?;
+    let plan = dir.plan(schema, &["--reindex-only-bloated", "30"]).await?;
+    let mut planned = plan_names(&plan);
+    planned.sort();
+    assert_eq!(planned, ["idx_emptied", "idx_rebuilt", "idx_still"]);
+
+    // After the plan: one is rebuilt by someone else, one shrinks to a page (bloat unknown)
+    client.batch_execute(&format!("REINDEX INDEX {schema}.idx_rebuilt")).await?;
+    client.batch_execute(&format!("TRUNCATE {schema}.emptied")).await?;
+
+    let before = index_oids(&client, schema).await?;
+    let (dry_code, dry_output) = dir.apply(&["--dry-run", "--on-drift", "abort"]).await?;
+    let after_dry = (index_oids(&client, schema).await?, plan_logbook(&client, &plan.plan_id).await?);
+    // Skips for bloat are not drift, so abort lets the run go ahead
+    let (code, output) = dir.apply(&["--on-drift", "abort"]).await?;
+    let after = index_oids(&client, schema).await?;
+    let mut logbook = plan_logbook(&client, &plan.plan_id).await?;
+    let saved = plan_state(&client, &plan.plan_id).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(dry_code, Some(0), "{dry_output}");
+    assert_eq!(previewed(&dry_output), ["idx_still"], "{dry_output}");
+    assert_eq!(after_dry, (before.clone(), Vec::new()), "a dry run writes nothing");
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(rebuilt(&output, schema), previewed(&dry_output), "{output}");
+    assert_eq!(changed_oids(&before, &after), ["idx_still"], "{output}");
+    logbook.sort();
+    let expected: Vec<(String, String)> = [
+        ("idx_emptied", "below_bloat_threshold"),
+        ("idx_rebuilt", "below_bloat_threshold"),
+        ("idx_still", "success"),
+    ]
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .into();
+    assert_eq!(logbook, expected, "{output}");
+    assert_eq!(
+        saved.values().map(String::as_str).collect::<Vec<_>>(),
+        ["skipped", "skipped", "completed"],
+        "by name: emptied, rebuilt, still"
+    );
+    Ok(())
+}

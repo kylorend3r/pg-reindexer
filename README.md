@@ -219,9 +219,11 @@ The `sha256` detects accidental edits and truncation. It is **not a signature**:
 
 `--on-drift skip` (default) runs the rest. `--on-drift abort` stops before any work starts if anything would be skipped.
 
-The surviving indexes run **in plan order** through the same engine as a normal run: safety checks, long-transaction check, replica lag throttling, validation, logbook, and optionally `--comment`, `--tablespace` and `--analyze-tables`. With several threads, indexes of one table keep their relative order and different tables run in parallel. The bloat filter used to make the plan is not applied again: the reviewed list is what runs. A long-running transaction stop exits with code **3**; other failures exit with code 1. As in a normal run, an individual index that fails to rebuild is recorded as `failed` in the logbook.
+The surviving indexes run **in plan order** through the same engine as a normal run: safety checks, long-transaction check, replica lag throttling, validation, logbook, and optionally `--comment`, `--tablespace` and `--analyze-tables`. With several threads, indexes of one table keep their relative order and different tables run in parallel. A long-running transaction stop exits with code **3**; other failures exit with code 1. As in a normal run, an individual index that fails to rebuild is recorded as `failed` in the logbook.
 
-`--dry-run` performs every check above and prints the statements, **without writing anything**.
+**Bloat is checked again.** If the plan was made with `--reindex-only-bloated`, `apply` estimates each index again just before rebuilding it, with the threshold recorded in the plan. An index that has dropped below the threshold, for example because something else already rebuilt it, is skipped and logged as `below_bloat_threshold`. As in a normal run, an index whose bloat can no longer be estimated is skipped too, with a warning. These skips are not drift, so `--on-drift abort` does not stop on them. `apply` only ever drops entries this way; it never adds indexes. A plan made without the filter is not checked for bloat. See [Bloat Estimate](#bloat-estimate) for how far to trust the estimate.
+
+`--dry-run` performs every check above, including this one, and prints the statements, **without writing anything**.
 
 ### Resuming
 

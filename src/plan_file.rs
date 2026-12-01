@@ -4,6 +4,7 @@
 //! A plan holds identifiers and metadata only, never SQL. Its `sha256` detects accidental
 //! edits and truncation; it is an integrity check, not a signature.
 
+use crate::config::MAX_BLOAT_THRESHOLD_PERCENTAGE;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -166,6 +167,9 @@ impl PlanFile {
             anyhow::bail!("plan_id is not a UUID: '{}'", self.plan_id);
         }
         self.generated_at()?;
+        if self.selection.reindex_only_bloated.is_some_and(|t| t > MAX_BLOAT_THRESHOLD_PERCENTAGE) {
+            anyhow::bail!("selection.reindex_only_bloated must be between 0 and {MAX_BLOAT_THRESHOLD_PERCENTAGE}");
+        }
         if self.source.database.is_empty() || self.source.system_identifier.is_empty() {
             anyhow::bail!("source.database and source.system_identifier must not be empty");
         }
@@ -428,6 +432,7 @@ pub(crate) mod tests {
         };
         check(|p| p.plan_id = "abc".into(), "not a UUID");
         check(|p| p.generated_at = "yesterday".into(), "RFC 3339");
+        check(|p| p.selection.reindex_only_bloated = Some(101), "between 0 and 100");
         check(|p| p.items[0].index.clear(), "empty or contains a NUL");
         check(|p| p.items[0].schema.push('\0'), "empty or contains a NUL");
         check(|p| p.items[0].indexdef_md5 = "zz".into(), "MD5");
