@@ -49,6 +49,27 @@ fn resolve_analyze_targets(
     targets
 }
 
+/// Waits for `work` to finish, however long it takes, as long as nobody asks to cancel. Once
+/// `cancel_rx` turns true, `work` gets `grace` more time; `None` means it did not finish.
+async fn wait_with_shutdown_timeout<F: std::future::Future>(
+    work: F,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    grace: std::time::Duration,
+) -> Option<F::Output> {
+    let shutdown_deadline = async move {
+        if cancel_rx.wait_for(|cancelled| *cancelled).await.is_err() {
+            // The sender is gone, so cancellation can no longer be requested
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        biased;
+        output = work => Some(output),
+        _ = shutdown_deadline => None,
+    }
+}
+
 /// Worker configuration for creating worker tasks
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -242,49 +263,51 @@ impl ReindexOrchestrator {
             );
         }
 
-        // Wait for all tasks with timeout
-        let result = tokio::time::timeout(
-            tokio::time::Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
-            async {
-                let mut error_count = 0;
-                for (worker_id, task) in tasks.into_iter().enumerate() {
-                    match task.await {
-                        Ok(Ok(_)) => {
-                            // Worker completed successfully
-                            logger.log(
-                                logging::LogLevel::Info,
-                                &format!("Worker {} completed successfully", worker_id),
-                            );
-                        }
-                        Ok(Err(e)) => {
-                            error_count += 1;
-                            eprintln!("  ✗ Worker {} failed: {}", worker_id, e);
-                            logger.log(
-                                logging::LogLevel::Error,
-                                &format!("Worker {} failed: {}", worker_id, e),
-                            );
-                        }
-                        Err(e) => {
-                            error_count += 1;
-                            eprintln!("  ✗ Worker {} panicked: {}", worker_id, e);
-                            logger.log(
-                                logging::LogLevel::Error,
-                                &format!("Worker {} panicked: {}", worker_id, e),
-                            );
-                        }
+        // A run may take hours. The shutdown timeout only starts once cancellation is requested.
+        let wait_all = async {
+            let mut error_count = 0;
+            for (worker_id, task) in tasks.into_iter().enumerate() {
+                match task.await {
+                    Ok(Ok(_)) => {
+                        // Worker completed successfully
+                        logger.log(
+                            logging::LogLevel::Info,
+                            &format!("Worker {} completed successfully", worker_id),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        error_count += 1;
+                        eprintln!("  ✗ Worker {} failed: {}", worker_id, e);
+                        logger.log(
+                            logging::LogLevel::Error,
+                            &format!("Worker {} failed: {}", worker_id, e),
+                        );
+                    }
+                    Err(e) => {
+                        error_count += 1;
+                        eprintln!("  ✗ Worker {} panicked: {}", worker_id, e);
+                        logger.log(
+                            logging::LogLevel::Error,
+                            &format!("Worker {} panicked: {}", worker_id, e),
+                        );
                     }
                 }
-                error_count
-            },
+            }
+            error_count
+        };
+        let result = wait_with_shutdown_timeout(
+            wait_all,
+            cancel_rx.clone(),
+            std::time::Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
         )
         .await;
 
         match result {
-            Ok(error_count) => {
+            Some(error_count) => {
                 // All workers completed within timeout
                 Ok((error_count, false))
             }
-            Err(_) => {
+            None => {
                 // Timeout occurred
                 logger.log(
                     logging::LogLevel::Warning,
@@ -411,4 +434,46 @@ impl ReindexOrchestrator {
     }
 }
 
+#[cfg(test)]
+mod shutdown_timeout_tests {
+    use super::wait_with_shutdown_timeout;
+    use std::time::Duration;
 
+    const GRACE: Duration = Duration::from_millis(50);
+
+    async fn work(ms: u64) -> u8 {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        7
+    }
+
+    #[tokio::test]
+    async fn long_work_is_not_cut_off_without_a_cancellation() {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        assert_eq!(wait_with_shutdown_timeout(work(250), rx, GRACE).await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_sender_is_not_a_cancellation() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        assert_eq!(wait_with_shutdown_timeout(work(250), rx, GRACE).await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn after_a_cancellation_the_work_gets_only_the_grace_period() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert_eq!(wait_with_shutdown_timeout(work(5_000), rx, GRACE).await, None);
+    }
+
+    #[tokio::test]
+    async fn work_that_finishes_within_the_grace_period_is_kept() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tx.send(true).unwrap();
+        assert_eq!(wait_with_shutdown_timeout(work(5), rx, GRACE).await, Some(7));
+    }
+}

@@ -2240,3 +2240,20 @@ async fn test_dry_run_applies_the_bloat_filter_like_a_real_run() -> Result<()> {
     assert_eq!(logbook_before, logbook_after_preview, "a dry run must not write logbook rows");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore] // Requires database connection (see docs/TEST_DATABASE.md)
+async fn test_run_longer_than_the_shutdown_timeout_finishes() -> Result<()> {
+    let client = create_test_connection().await?;
+    let schema = "long_run";
+    create_sized_indexes(&client, schema, &[100, 100, 100, 100]).await?;
+
+    // Four acquisitions paced 9s apart keep the run going well past the 30s shutdown timeout
+    let run = run_reindexer(schema, &["--pacing-ms", "9000"]).await?;
+    drop_test_schema(&client, schema).await?;
+
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    assert_eq!(rebuilt(&run.log, schema).len(), 4, "{}", run.log);
+    assert!(!run.log.contains("Cancellation detected"), "{}", run.log);
+    Ok(())
+}
