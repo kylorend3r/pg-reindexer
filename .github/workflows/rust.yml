@@ -43,9 +43,15 @@ jobs:
   integration_tests:
     runs-on: ubuntu-latest
 
+    # plan and apply depend on the system catalogs, and plan has a separate query below 16
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 16, 18]
+
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_USER: postgres
