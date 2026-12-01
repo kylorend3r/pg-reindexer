@@ -727,6 +727,17 @@ fn merge_config(config_file: Config, mut args: Args, matches: &ArgMatches) -> Ar
     args
 }
 
+/// The options typed before a subcommand name. clap accepts them there, but the subcommand
+/// never sees them.
+fn flags_before_subcommand(matches: &ArgMatches) -> Vec<String> {
+    let command = Args::command();
+    command
+        .get_arguments()
+        .filter(|arg| matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine))
+        .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let matches = Args::command().get_matches();
@@ -745,7 +756,8 @@ async fn main() -> Result<()> {
         let plan_matches = matches
             .subcommand_matches("plan")
             .context("missing arguments for the plan subcommand")?;
-        return pg_reindexer::plan::run_plan(plan_args, plan_matches).await;
+        return pg_reindexer::plan::run_plan(plan_args, plan_matches, &flags_before_subcommand(&matches))
+            .await;
     }
 
     // Load and merge configuration file if provided. Unknown keys are only warned about;

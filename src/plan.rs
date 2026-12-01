@@ -1,10 +1,15 @@
 use clap::{parser::ValueSource, ArgMatches};
 use crate::config::MAX_BLOAT_THRESHOLD_PERCENTAGE;
 use crate::index_operations::{bloat_skip_message, parse_name_list};
-use crate::connection::{ConnectionConfig, create_connection_ssl};
+use crate::connection::{create_connection_ssl, get_system_identifier, ConnectionConfig};
+use crate::drift::{fetch_catalog_indexes, ineligibility_reason, CatalogMap};
+use crate::plan_file::{
+    check_output_free, write_atomic, PlanFile, PlanItem, PlanSelection, PlanSource, BLOAT_METHOD,
+    FORMAT_VERSION, PLAN_ACCESS_METHOD,
+};
 use crate::logging::Logger;
 use crate::queries::{GET_PLAN_INDEXES, GET_PLAN_INDEXES_COMPAT};
-use crate::schema::discover_all_user_schemas;
+use crate::schema::{discover_all_user_schemas, schema_exists};
 use crate::types::{LogFormat, PlanIndexInfo, PlanOutputFormat, SortBy, SslMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -99,12 +104,15 @@ pub struct PlanArgs {
         long,
         default_value = "json",
         value_parser = clap::value_parser!(PlanOutputFormat),
-        help = "Output format: json or csv"
+        help = "Output format: json, csv, or plan (a plan file for the apply subcommand; plain non-unique B-tree indexes only)"
     )]
     pub format: PlanOutputFormat,
 
-    #[arg(long, help = "Write output to file instead of stdout")]
+    #[arg(short = 'o', long, help = "Write output to file instead of stdout")]
     pub output: Option<String>,
+
+    #[arg(long, help = "With --format plan: overwrite the output file if it exists")]
+    pub force: bool,
 }
 
 /// Top-level keys the plan subcommand reads from a TOML file, in addition to `CONFIG_FILE_KEYS`.
@@ -212,6 +220,11 @@ fn merge_plan_config(cfg: PlanConfig, mut args: PlanArgs, matches: &ArgMatches) 
     }
     if args.output.is_none() {
         args.output = cfg.output;
+    }
+    // A shared file often sets these for the reindex run. json and csv never applied them, so
+    // only a plan file takes them from the file: existing json and csv output stays the same.
+    if args.format != PlanOutputFormat::Plan {
+        return args;
     }
     if args.table.is_none() {
         args.table = cfg.table;
@@ -467,11 +480,109 @@ fn output_csv(ranked: &[PlanIndexInfo], dest: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// Entry point for the `plan` subcommand
-pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
+/// The candidates a plan file may contain, still unranked
+async fn eligible_rows(
+    client: &tokio_postgres::Client,
+    rows: Vec<PlanIndexInfo>,
+) -> Result<(Vec<PlanIndexInfo>, CatalogMap)> {
+    let wanted: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.schema_name.as_str(), r.index_name.as_str()))
+        .collect();
+    let catalog = fetch_catalog_indexes(client, &wanted).await?;
+    let eligible = rows
+        .into_iter()
+        .filter(|row| {
+            catalog
+                .get(&(row.schema_name.clone(), row.index_name.clone()))
+                .is_some_and(|c| ineligibility_reason(c).is_none() && c.is_valid && c.is_ready)
+        })
+        .collect();
+    Ok((eligible, catalog))
+}
+
+/// Plan items in ranked order. Every ranked row must be in `catalog`.
+fn plan_items(ranked: &[PlanIndexInfo], catalog: &CatalogMap) -> Result<Vec<PlanItem>> {
+    ranked
+        .iter()
+        .zip(1u64..)
+        .map(|(row, seq)| {
+            let current = catalog
+                .get(&(row.schema_name.clone(), row.index_name.clone()))
+                .with_context(|| format!("No catalog data for {}.{}", row.schema_name, row.index_name))?;
+            Ok(PlanItem {
+                seq,
+                schema: row.schema_name.clone(),
+                table: current.table.clone(),
+                index: row.index_name.clone(),
+                access_method: current.access_method.clone(),
+                size_bytes: current.size_bytes,
+                estimated_bloat_percent: row.estimated_bloat_percent.map(round_percent),
+                scan_count: row.scan_count,
+                indexdef_md5: current.indexdef_md5.clone(),
+            })
+        })
+        .collect()
+}
+
+async fn plan_source(client: &tokio_postgres::Client, connection: &ConnectionConfig) -> Result<PlanSource> {
+    let row = client
+        .query_one("SELECT current_database()::text, current_setting('server_version_num')::int", &[])
+        .await
+        .context("Failed to read the database name and server version")?;
+    Ok(PlanSource {
+        database: row.get(0),
+        host: connection.host.clone(),
+        port: connection.port,
+        server_version_num: row.get(1),
+        system_identifier: get_system_identifier(client).await?,
+    })
+}
+
+fn write_plan_file(plan: &PlanFile, output: Option<&str>, force: bool) -> Result<()> {
+    let json = plan.to_json()?;
+    match output {
+        Some(path) => write_atomic(path, &json, force)?,
+        None => std::io::stdout().lock().write_all(json.as_bytes())?,
+    }
+    // On stderr, so that stdout stays a valid plan file
+    if plan.items.is_empty() {
+        eprintln!("Warning: no index qualifies; the plan is empty");
+    }
+    eprintln!(
+        "Plan {}: {} index(es){}\nsha256: {}",
+        plan.plan_id,
+        plan.items.len(),
+        output.map(|path| format!(" written to {path}")).unwrap_or_default(),
+        plan.sha256
+    );
+    Ok(())
+}
+
+/// Entry point for the `plan` subcommand. `flags_before_subcommand` names the options that
+/// were typed before `plan`, where they have no effect.
+pub async fn run_plan(
+    mut args: PlanArgs,
+    matches: &ArgMatches,
+    flags_before_subcommand: &[String],
+) -> Result<()> {
     if let Some(config_path) = args.config.clone() {
         let cfg = load_plan_config(&config_path)?;
         args = merge_plan_config(cfg, args, matches);
+    }
+
+    let for_plan_file = args.format == PlanOutputFormat::Plan;
+    if for_plan_file {
+        // A plan is reviewed and then executed, so an option must never be silently dropped
+        if !flags_before_subcommand.is_empty() {
+            anyhow::bail!(
+                "With --format plan, put options after 'plan'. Not accepted before it: {}",
+                flags_before_subcommand.join(", ")
+            );
+        }
+        if let Some(path) = &args.output {
+            check_output_free(path, args.force)?;
+        }
     }
 
     if args.schema.is_none() && !args.discover_all_schemas {
@@ -523,6 +634,15 @@ pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
         return Err(anyhow::anyhow!("No schemas found to plan"));
     }
 
+    // A mistyped schema name would otherwise produce a plausible, empty plan
+    if for_plan_file {
+        for schema in &schemas {
+            if !schema_exists(&client, schema).await? {
+                anyhow::bail!("Schema '{schema}' does not exist in the database");
+            }
+        }
+    }
+
     let rows = query_plan_indexes(&client, &schemas).await?;
     // Filter before ranking: with several criteria the scores depend on the candidate set
     let (rows, bloat_counts) = filter.apply(rows);
@@ -532,6 +652,33 @@ pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
             bloat_counts.below_threshold, bloat_counts.unknown
         );
     }
+    if for_plan_file {
+        let (rows, catalog) = eligible_rows(&client, rows).await?;
+        let items = plan_items(&rank_indexes(rows, &criteria), &catalog)?;
+        let mut plan = PlanFile {
+            format_version: FORMAT_VERSION,
+            plan_id: uuid::Uuid::new_v4().to_string(),
+            generated_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source: plan_source(&client, &conn_cfg).await?,
+            selection: PlanSelection {
+                schemas,
+                table: filter.table,
+                access_method: PLAN_ACCESS_METHOD.to_string(),
+                min_size_gb: filter.min_size_gb,
+                max_size_gb: filter.max_size_gb,
+                exclude_indexes: filter.exclude_indexes,
+                reindex_only_bloated: filter.reindex_only_bloated,
+                sort_by: criteria.iter().map(ToString::to_string).collect(),
+                bloat_method: BLOAT_METHOD.to_string(),
+            },
+            items,
+            sha256: String::new(),
+        };
+        plan.seal()?;
+        return write_plan_file(&plan, args.output.as_deref(), args.force);
+    }
+
     let ranked = rank_indexes(rows, &criteria);
 
     match &args.output {
@@ -540,16 +687,16 @@ pub async fn run_plan(mut args: PlanArgs, matches: &ArgMatches) -> Result<()> {
                 .with_context(|| format!("Failed to create output file: {}", path))?;
             let mut writer = std::io::BufWriter::new(file);
             match args.format {
-                PlanOutputFormat::Json => output_json(&ranked, &mut writer),
                 PlanOutputFormat::Csv => output_csv(&ranked, &mut writer),
+                PlanOutputFormat::Json | PlanOutputFormat::Plan => output_json(&ranked, &mut writer),
             }
         }
         None => {
             let stdout = std::io::stdout();
             let mut locked = stdout.lock();
             match args.format {
-                PlanOutputFormat::Json => output_json(&ranked, &mut locked),
                 PlanOutputFormat::Csv => output_csv(&ranked, &mut locked),
+                PlanOutputFormat::Json | PlanOutputFormat::Plan => output_json(&ranked, &mut locked),
             }
         }
     }
@@ -626,7 +773,7 @@ mod plan_precedence_tests {
 
     #[test]
     fn typed_selection_flags_beat_the_file() {
-        let file = "table = \"f\"\nmin-size-gb = 5\nmax-size-gb = 9\nexclude-indexes = \"f\"\nreindex-only-bloated = 50\n";
+        let file = "format = \"plan\"\ntable = \"f\"\nmin-size-gb = 5\nmax-size-gb = 9\nexclude-indexes = \"f\"\nreindex-only-bloated = 50\n";
         let a = merged(
             &["--table", "t", "--min-size-gb", "0", "--max-size-gb", "1", "--exclude-indexes", "x", "--reindex-only-bloated", "0"],
             file,
@@ -635,6 +782,12 @@ mod plan_precedence_tests {
         assert_eq!((a.min_size_gb, a.max_size_gb, a.reindex_only_bloated), (Some(0), Some(1), Some(0)));
         let b = merged(&[], file);
         assert_eq!((b.min_size_gb, b.max_size_gb, b.reindex_only_bloated), (Some(5), Some(9), Some(50)));
+    }
+
+    #[test]
+    fn selection_keys_in_the_file_only_apply_to_a_plan_file() {
+        let a = merged(&["--format", "json"], "min-size-gb = 5\nexclude-indexes = \"x\"\ntable = \"t\"\n");
+        assert_eq!((a.min_size_gb, a.exclude_indexes, a.table), (None, None, None));
     }
 
     #[test]

@@ -389,6 +389,17 @@ pub enum SortBy {
     Age,
 }
 
+impl std::fmt::Display for SortBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SortBy::Bloat => "bloat",
+            SortBy::Size => "size",
+            SortBy::ScanFrequency => "scan-frequency",
+            SortBy::Age => "age",
+        })
+    }
+}
+
 impl std::str::FromStr for SortBy {
     type Err = String;
 
@@ -412,6 +423,8 @@ pub enum PlanOutputFormat {
     #[default]
     Json,
     Csv,
+    /// A plan file for `apply`
+    Plan,
 }
 
 impl std::str::FromStr for PlanOutputFormat {
@@ -421,8 +434,9 @@ impl std::str::FromStr for PlanOutputFormat {
         match s.to_lowercase().as_str() {
             "json" => Ok(PlanOutputFormat::Json),
             "csv" => Ok(PlanOutputFormat::Csv),
+            "plan" => Ok(PlanOutputFormat::Plan),
             other => Err(format!(
-                "Invalid output format '{}'. Valid: json, csv",
+                "Invalid output format '{}'. Valid: json, csv, plan",
                 other
             )),
         }

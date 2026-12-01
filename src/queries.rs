@@ -71,6 +71,9 @@ pub const ANALYZE_TABLE_SKIP_LOCKED: &str = r#"ANALYZE (SKIP_LOCKED) "{}"."{}" "
 /// Plain ANALYZE — fallback for PostgreSQL < 14
 pub const ANALYZE_TABLE: &str = r#"ANALYZE "{}"."{}" "#;
 
+/// Identifies the cluster; physical standbys share it with their primary
+pub const GET_SYSTEM_IDENTIFIER: &str = "SELECT system_identifier::text FROM pg_control_system()";
+
 /// PostgreSQL server version number (for example: 140010 for 14.10)
 pub const GET_PG_VERSION_NUM: &str = "SELECT current_setting('server_version_num')::int";
 
