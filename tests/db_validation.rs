@@ -2441,7 +2441,6 @@ async fn test_plan_apply_round_trip_over_every_index_kind() -> Result<()> {
     planned.sort();
     assert_eq!(planned, ELIGIBLE_KINDS, "only plain, non-unique B-tree indexes");
     let file = std::fs::read_to_string(dir.path("plan.json"))?;
-    assert!(!file.contains(&get_db_config().4), "no password in the plan file");
     assert!(!file.contains("REINDEX") && !file.contains("CREATE"), "no SQL in the plan file");
 
     let before = index_oids(&client, schema).await?;
@@ -2928,6 +2927,8 @@ async fn test_plan_apply_permissions_dry_run_and_table_upgrade() -> Result<()> {
     .await?;
     let tool_schema = "SELECT to_regnamespace('reindexer') IS NOT NULL";
     let after_plan: bool = client.query_one(tool_schema, &[]).await?.get(0);
+    let written = std::fs::read_to_string(&path)?;
+    assert!(!written.contains("pa-reader-secret") && !written.contains("password"), "{written}");
 
     let apply_args = dir.apply_args(&["--dry-run"]);
     let apply_args: Vec<&str> = apply_args.iter().map(String::as_str).collect();
