@@ -1,0 +1,3 @@
+rank,schema_name,table_name,index_name,index_type,size_bytes,size_pretty,scan_count,last_scan,estimated_bloat_percent
+1,s,a,"x,y",btree,8192,x,0,,38.46
+2,s,b,plain,btree,16384,x,0,2026-11-29T09:00:00Z,

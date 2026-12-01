@@ -14,6 +14,16 @@ const REPLICA_LAG_BACKOFF_MS: u64 = 5_000;
 const REPLICA_LAG_WARN_INTERVAL_SECS: u64 = 60;
 const DEFAULT_REPLICA_LAG_WAIT_SECS: u64 = 1_800;
 
+/// Splits a comma-separated list of names, ignoring blanks around and between them
+pub fn parse_name_list(list: Option<&str>) -> Vec<String> {
+    list.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Check if an index name matches PostgreSQL's temporary concurrent reindex pattern
 /// This matches names like "_ccnew", "_ccnew1", "_ccnew2", etc.
 pub fn is_temporary_concurrent_reindex_index(index_name: &str) -> bool {

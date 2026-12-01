@@ -1231,15 +1231,10 @@ async fn process_database(
     };
 
     // Parse exclude-indexes if provided
-    let excluded_indexes: HashSet<String> = if let Some(exclude_list) = &args.exclude_indexes {
-        exclude_list
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let excluded_indexes: HashSet<String> =
+        pg_reindexer::index_operations::parse_name_list(args.exclude_indexes.as_deref())
+            .into_iter()
+            .collect();
 
     if !excluded_indexes.is_empty() {
         logger_arc.log(

@@ -5,6 +5,7 @@ pub mod checks;
 pub mod config;
 pub mod connection;
 pub mod credentials;
+pub mod drift;
 pub mod index_operations;
 pub mod logging;
 pub mod memory_table;
