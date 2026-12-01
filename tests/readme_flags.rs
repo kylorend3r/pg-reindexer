@@ -1,5 +1,5 @@
 //! Documentation drift guard: every `--flag` mentioned in README.md must exist
-//! in the `--help` output of the main command or of the `plan` subcommand.
+//! in the `--help` output of the main command or of a subcommand.
 //! No database needed.
 
 use assert_cmd::Command;
@@ -35,7 +35,12 @@ fn long_flags(text: &str) -> BTreeSet<String> {
 #[test]
 fn readme_only_documents_flags_that_exist() {
     let readme = include_str!("../README.md");
-    let known = format!("{}\n{}", help_of(&["--help"]), help_of(&["plan", "--help"]));
+    let known = format!(
+        "{}\n{}\n{}",
+        help_of(&["--help"]),
+        help_of(&["plan", "--help"]),
+        help_of(&["apply", "--help"])
+    );
 
     // Flags that belong to other tools the README shows (cargo build --release).
     const OTHER_TOOLS: &[&str] = &["--release"];

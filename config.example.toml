@@ -83,3 +83,7 @@ sslmode = "disable"  # "disable" (default), "require", "verify-ca" or "verify-fu
 resume = false  # Built-in default: false
 silence-mode = false  # Built-in default: false
 # order-by-size = "asc"  # "asc" or "desc". Built-in default: ascending
+
+# apply subcommand (selection settings above are ignored by apply: the plan is the selection)
+# max-plan-age-hours = 168  # Built-in default: 168. Refuse older plans; 0 turns the limit off
+# on-drift = "skip"  # "skip" (default) or "abort" when the database no longer matches the plan

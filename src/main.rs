@@ -776,7 +776,13 @@ async fn main() -> Result<()> {
     if let Some(config_path) = &args.config {
         let config = load_config_file(config_path)
             .context("Failed to load configuration file")?;
-        config_warnings = unknown_key_warnings(config_path, pg_reindexer::config::CONFIG_FILE_KEYS)?;
+        // Settings of `apply` are expected in a shared file
+        let known: Vec<&str> = pg_reindexer::config::CONFIG_FILE_KEYS
+            .iter()
+            .chain(pg_reindexer::config::APPLY_CONFIG_KEYS)
+            .copied()
+            .collect();
+        config_warnings = unknown_key_warnings(config_path, &known)?;
         args = merge_config(config, args, &matches);
     }
 
@@ -1521,6 +1527,7 @@ mod config_file_tests {
             .filter_map(setting_from_line)
             .map(|(key, _)| key)
             .filter(|key| !known.contains(key))
+            .filter(|key| !pg_reindexer::config::APPLY_CONFIG_KEYS.contains(&key.as_str()))
             .collect();
         assert!(
             unknown.is_empty(),
